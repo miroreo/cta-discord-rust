@@ -1,6 +1,6 @@
 //! Background collectors that turn realtime feeds into `observations` rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,8 @@ use crate::CTASharedData;
 const RAIL_POLL_SECS: u64 = 30;
 /// Delays beyond this are treated as a bad trip match rather than real service.
 const MAX_PLAUSIBLE_DELAY_SECS: i32 = 90 * 60;
+/// How long a run can be missing from the feed before it counts as new again.
+const RUN_FORGET_SECS: i64 = 10 * 60;
 const SCHEDULE_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 const SCHEDULE_RETRY: Duration = Duration::from_secs(60 * 60);
 
@@ -160,7 +162,11 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
   );
 
   let mut tracker = ArrivalTracker::default();
-  let mut anchors: HashMap<i32, Anchor> = HashMap::new();
+  // run -> (trip it is pinned to, the stop it was pinned at). The anchor stop is never scored.
+  let mut anchors: HashMap<i32, (Anchor, i32)> = HashMap::new();
+  // run -> when it was last in the feed. Brief dropouts don't make a run "new" again.
+  let mut last_seen: HashMap<i32, DateTime<Tz>> = HashMap::new();
+  let mut seeded = false;
   let mut ticker = interval(Duration::from_secs(RAIL_POLL_SECS));
   ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
   loop {
@@ -201,31 +207,46 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
       );
     }
 
-    // Pin runs that are heading for an origin stop to the trip departing nearest that time.
+    // Pin each run that has just entered the feed to the scheduled trip nearest its predicted
+    // arrival at its next stop. A train that just appeared hasn't built up much delay, so that match
+    // is reliable, and later stops are scored against the same trip. Trains already running when
+    // the bot starts (the first poll) are skipped, since their delay may already be large.
     let mut newly_anchored = 0;
     for s in &sightings {
-      if anchors.contains_key(&s.run) {
+      let is_new = !last_seen.contains_key(&s.run);
+      last_seen.insert(s.run, now);
+      if !seeded || !is_new {
         continue;
       }
       let stop = s.next_stop.to_string();
-      if let Some(a) = schedule.anchor(s.route.gtfs_id(), &stop, s.arrival) {
-        anchors.insert(s.run, a);
+      let anchor = schedule.anchor(s.route.gtfs_id(), &stop, s.arrival);
+      println!(
+        "OTP: new run {} on {} heading for stop {stop}: {}",
+        s.run,
+        s.route.gtfs_id(),
+        if anchor.is_some() { "anchored" } else { "no scheduled trip nearby, skipped" }
+      );
+      if let Some(a) = anchor {
+        anchors.insert(s.run, (a, s.next_stop));
         newly_anchored += 1;
       }
     }
-    let live_runs: HashSet<i32> = sightings.iter().map(|s| s.run).collect();
+    seeded = true;
 
     let train_count = sightings.len();
     let arrivals = tracker.update(now, sightings);
     let (mut scored, mut stored) = (0, 0);
     for a in &arrivals {
-      // Runs we never saw leave a terminal (e.g. already mid-line at startup) can't be scored.
-      let Some(anchor) = anchors.get(&a.run) else {
+      // Runs already mid-line at startup were never anchored and can't be scored.
+      let Some((anchor, anchor_stop)) = anchors.get(&a.run) else {
         continue;
       };
       let stop_id = a.stop_id.to_string();
       let finished_trip = schedule.is_last_stop(anchor, &stop_id);
-      let scheduled = schedule.scheduled_at(anchor, &stop_id);
+      // The stop a run was anchored at was matched by nearest time, so it says nothing about delay.
+      let scheduled = schedule
+        .scheduled_at(anchor, &stop_id)
+        .filter(|_| a.stop_id != *anchor_stop);
       let on_route = schedule.route_of(anchor) == Some(a.route.gtfs_id());
       let obs = scheduled.filter(|_| on_route).map(|scheduled| Observation {
         agency: Agency::CtaRail,
@@ -237,7 +258,9 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
         actual_at: a.at,
       });
       if finished_trip {
+        // The run turns around and starts a new trip: treat its next sighting as a new run.
         anchors.remove(&a.run);
+        last_seen.remove(&a.run);
       }
       let Some(obs) = obs else { continue };
       // A huge gap means we pinned the wrong trip (or the train was taken out of service).
@@ -251,8 +274,9 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
         Err(e) => println!("OTP: failed to record observation: {e}"),
       }
     }
-    // Forget runs that have left the feed.
-    anchors.retain(|run, _| live_runs.contains(run));
+    // Forget runs that have been out of the feed for a while.
+    last_seen.retain(|_, seen| (now - *seen).num_seconds() < RUN_FORGET_SECS);
+    anchors.retain(|run, _| last_seen.contains_key(run));
 
     if !arrivals.is_empty() || newly_anchored > 0 {
       println!(

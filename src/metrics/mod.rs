@@ -2,6 +2,7 @@
 //! observed arrivals from realtime feeds compared against the GTFS schedule.
 
 pub mod collector;
+pub mod daily;
 pub mod report;
 pub mod schedule;
 

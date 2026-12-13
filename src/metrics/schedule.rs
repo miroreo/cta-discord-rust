@@ -4,10 +4,11 @@
 //! it once and keep only rail (`route_type == 1`) trips.
 //!
 //! The current CTA feed has no run numbers, so a Train Tracker run can't be looked up directly.
-//! Instead a run is *anchored* to a scheduled trip when it is first seen heading for an origin stop
-//! (the first stop of some trip), where trains run close to schedule and the nearest departure is
-//! unambiguous. Every later stop of that run is then scored against the same trip. Matching each
-//! arrival to the nearest slot instead would cap measured delay at about half the headway.
+//! Instead a run is *anchored* to a scheduled trip the first time it appears in the realtime feed,
+//! by picking the trip scheduled nearest its predicted arrival at its next stop. A train that has
+//! just entered the feed hasn't built up much delay, so that match is reliable. Every later stop of
+//! that run is then scored against the same trip. Matching every arrival to the nearest slot
+//! instead would cap measured delay at about half the headway.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -17,8 +18,8 @@ use chrono_tz::{America::Chicago, Tz};
 use serde::Deserialize;
 use thiserror::Error;
 
-/// A run is only anchored to a trip whose origin departure is within this of the observed time.
-const MAX_ANCHOR_DISTANCE_SECS: i64 = 20 * 60;
+/// A run is only anchored to a trip scheduled within this of the observed arrival time.
+const MAX_ANCHOR_DISTANCE_SECS: i64 = 15 * 60;
 
 #[derive(Error, Debug)]
 pub enum ScheduleError {
@@ -103,8 +104,8 @@ pub struct RailSchedule {
   /// (service_id, date) -> service added (true) or removed (false)
   exceptions: HashMap<(String, NaiveDate), bool>,
   trips: HashMap<String, TripSchedule>,
-  /// (route_id, first stop_id) -> trips that start there. Platform stop ids are direction-specific.
-  origins: HashMap<(String, String), Vec<String>>,
+  /// (route_id, stop_id) -> trips that serve the stop. Platform stop ids are direction-specific.
+  by_stop: HashMap<(String, String), Vec<String>>,
 }
 
 /// "HH:MM:SS" where HH may exceed 23 for trips running past midnight.
@@ -216,18 +217,20 @@ impl RailSchedule {
       trip.stops.entry(row.stop_id).or_insert(secs);
     }
 
-    schedule.build_origins();
+    schedule.build_index();
     Ok(schedule)
   }
 
-  fn build_origins(&mut self) {
-    self.origins.clear();
+  fn build_index(&mut self) {
+    self.by_stop.clear();
     for (trip_id, trip) in &self.trips {
-      self
-        .origins
-        .entry((trip.route_id.clone(), trip.first.1.clone()))
-        .or_default()
-        .push(trip_id.clone());
+      for stop_id in trip.stops.keys() {
+        self
+          .by_stop
+          .entry((trip.route_id.clone(), stop_id.clone()))
+          .or_default()
+          .push(trip_id.clone());
+      }
     }
   }
 
@@ -261,22 +264,14 @@ impl RailSchedule {
     Some(Chicago.from_local_datetime(&noon).earliest()? - Duration::hours(12))
   }
 
-  /// Whether `stop_id` is the first stop of any scheduled trip on `route_id`.
-  pub fn is_origin(&self, route_id: &str, stop_id: &str) -> bool {
-    self
-      .origins
-      .contains_key(&(route_id.to_string(), stop_id.to_string()))
-  }
-
-  /// Pins a run that is heading for origin stop `stop_id` at time `at` to the scheduled trip
-  /// departing closest to that time. Returns `None` when `stop_id` isn't an origin for the route or
-  /// nothing is scheduled nearby.
+  /// Pins a newly seen run that is due at `stop_id` at time `at` to the trip scheduled closest to
+  /// that time. Returns `None` when the route doesn't serve the stop or nothing is scheduled nearby.
   ///
-  /// Candidate service days are the observed day and the one before it (a 00:30 departure usually
+  /// Candidate service days are the observed day and the one before it (a 00:30 arrival usually
   /// belongs to yesterday's service).
   pub fn anchor(&self, route_id: &str, stop_id: &str, at: DateTime<Tz>) -> Option<Anchor> {
     let trip_ids = self
-      .origins
+      .by_stop
       .get(&(route_id.to_string(), stop_id.to_string()))?;
     let today = at.date_naive();
     let dates = [today, today.pred_opt()?];
@@ -297,8 +292,11 @@ impl RailSchedule {
         if !active.contains(trip.service_id.as_str()) {
           continue;
         }
-        let departs = day_start + Duration::seconds(trip.first.2);
-        let distance = (at - departs).num_seconds().abs();
+        let Some(secs) = trip.stops.get(stop_id) else {
+          continue;
+        };
+        let scheduled = day_start + Duration::seconds(*secs);
+        let distance = (at - scheduled).num_seconds().abs();
         if distance > MAX_ANCHOR_DISTANCE_SECS {
           continue;
         }
@@ -368,7 +366,7 @@ mod tests {
         },
       );
     }
-    s.build_origins();
+    s.build_index();
     s
   }
 
@@ -384,23 +382,23 @@ mod tests {
   }
 
   #[test]
-  fn anchors_to_nearest_departure_at_origin() {
+  fn anchors_to_trip_scheduled_nearest_at_any_stop() {
     let s = fixture();
-    // Friday 2026-12-11, train departing the origin at 08:01.
-    let a = s.anchor("Red", "100", at(11, 8, 1, 0)).unwrap();
+    // Friday 2026-12-11. Trip a is due at stop 101 at 08:05, trip b at 08:11.
+    let a = s.anchor("Red", "101", at(11, 8, 6, 0)).unwrap();
     assert_eq!(a.trip_id, "a");
     assert_eq!(a.service_date, NaiveDate::from_ymd_opt(2026, 12, 11).unwrap());
-    // 08:05 is closer to the 08:06 departure.
-    assert_eq!(s.anchor("Red", "100", at(11, 8, 5, 0)).unwrap().trip_id, "b");
+    // 08:09 is closer to trip b's 08:11.
+    assert_eq!(s.anchor("Red", "101", at(11, 8, 9, 0)).unwrap().trip_id, "b");
+    // Anchoring works at the first stop too.
+    assert_eq!(s.anchor("Red", "100", at(11, 8, 1, 0)).unwrap().trip_id, "a");
   }
 
   #[test]
-  fn only_origin_stops_anchor() {
+  fn unknown_stop_or_route_does_not_anchor() {
     let s = fixture();
-    assert!(s.is_origin("Red", "100"));
-    assert!(!s.is_origin("Red", "101"));
-    assert!(s.anchor("Red", "101", at(11, 8, 5, 0)).is_none());
-    assert!(s.anchor("Blue", "100", at(11, 8, 5, 0)).is_none());
+    assert!(s.anchor("Red", "999", at(11, 8, 5, 0)).is_none());
+    assert!(s.anchor("Blue", "101", at(11, 8, 5, 0)).is_none());
   }
 
   #[test]
