@@ -3,6 +3,7 @@ mod arrivaldisplay;
 mod commands;
 mod cta;
 mod db;
+mod metrics;
 mod util;
 mod watcher;
 extern crate dotenv;
@@ -60,6 +61,15 @@ impl EventHandler for Handler {
     commands::initialize(ctx.clone()).await;
 
     tokio::spawn(watcher::watch(ctx.clone()));
+
+    let shared = ctx
+      .data
+      .read()
+      .await
+      .get::<CTAShared>()
+      .expect("no shared data")
+      .clone();
+    tokio::spawn(metrics::collector::run_cta_rail(shared));
   }
   // async fn message(&self, ctx: Context, msg: Message) {
   //   if msg.content == "!ping" {
@@ -83,6 +93,7 @@ impl EventHandler for Handler {
           Some(commands::broadcast::run(&ctx, &command.data.options(), &interaction).await)
         }
         "alerts" => Some(commands::alerts::run(&ctx, &command.data.options()).await),
+        "ontime" => Some(commands::ontime::run(&ctx, &command.data.options()).await),
         _ => {
           Some(CreateInteractionResponseMessage::new().content("not implemented yet.".to_string()))
         }

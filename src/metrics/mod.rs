@@ -1,0 +1,146 @@
+//! On-time performance (OTP) metrics derived from schedule adherence:
+//! observed arrivals from realtime feeds compared against the GTFS schedule.
+
+pub mod collector;
+pub mod report;
+pub mod schedule;
+
+use chrono::{DateTime, NaiveDate};
+use chrono_tz::Tz;
+use sqlx::{Executor, Postgres};
+
+/// Arrivals earlier than this (in seconds, as a negative delay) count as early, not on time.
+pub const EARLY_THRESHOLD_SECS: i32 = -60;
+/// Arrivals later than this count as late. Metra's own standard is 5:59; we use 5 min for CTA/Pace.
+pub const LATE_THRESHOLD_SECS: i32 = 5 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agency {
+  CtaRail,
+  CtaBus,
+  Metra,
+  Pace,
+}
+
+impl Agency {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Agency::CtaRail => "cta_rail",
+      Agency::CtaBus => "cta_bus",
+      Agency::Metra => "metra",
+      Agency::Pace => "pace",
+    }
+  }
+
+  pub fn display_name(self) -> &'static str {
+    match self {
+      Agency::CtaRail => "CTA Rail",
+      Agency::CtaBus => "CTA Bus",
+      Agency::Metra => "Metra",
+      Agency::Pace => "Pace",
+    }
+  }
+
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "cta_rail" => Some(Agency::CtaRail),
+      "cta_bus" => Some(Agency::CtaBus),
+      "metra" => Some(Agency::Metra),
+      "pace" => Some(Agency::Pace),
+      _ => None,
+    }
+  }
+
+  pub const ALL: [Agency; 4] = [Agency::CtaRail, Agency::CtaBus, Agency::Metra, Agency::Pace];
+
+  /// Seconds late (inclusive) that still counts as on time.
+  pub fn late_threshold_secs(self) -> i32 {
+    match self {
+      Agency::Metra => 5 * 60 + 59,
+      _ => LATE_THRESHOLD_SECS,
+    }
+  }
+}
+
+/// Positive delay = late, negative = early.
+pub fn delay_secs(scheduled: DateTime<Tz>, actual: DateTime<Tz>) -> i32 {
+  i32::try_from((actual - scheduled).num_seconds()).unwrap_or(i32::MAX)
+}
+
+pub fn is_on_time(agency: Agency, delay_secs: i32) -> bool {
+  (EARLY_THRESHOLD_SECS..=agency.late_threshold_secs()).contains(&delay_secs)
+}
+
+#[derive(Debug, Clone)]
+pub struct Observation {
+  pub agency: Agency,
+  pub route_id: String,
+  pub trip_id: String,
+  pub stop_id: String,
+  pub service_date: NaiveDate,
+  pub scheduled_at: DateTime<Tz>,
+  pub actual_at: DateTime<Tz>,
+}
+
+/// Stores an observation. The first observation for a (trip, stop, service day) wins, which makes
+/// the collector safe to re-run or overlap. Returns whether a new row was written.
+pub async fn record_observation(
+  db: impl Executor<'_, Database = Postgres>,
+  obs: &Observation,
+) -> Result<bool, sqlx::Error> {
+  let delay = delay_secs(obs.scheduled_at, obs.actual_at);
+  let result = sqlx::query(
+    "INSERT INTO observations(agency, route_id, trip_id, stop_id, service_date, scheduled_at, actual_at, delay_secs)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (agency, trip_id, stop_id, service_date) DO NOTHING;",
+  )
+  .bind(obs.agency.as_str())
+  .bind(&obs.route_id)
+  .bind(&obs.trip_id)
+  .bind(&obs.stop_id)
+  .bind(obs.service_date)
+  .bind(obs.scheduled_at.to_utc())
+  .bind(obs.actual_at.to_utc())
+  .bind(delay)
+  .execute(db)
+  .await?;
+  Ok(result.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use chrono::TimeZone;
+  use chrono_tz::America::Chicago;
+
+  #[test]
+  fn on_time_window() {
+    assert!(is_on_time(Agency::CtaRail, 0));
+    assert!(is_on_time(Agency::CtaRail, 300));
+    assert!(!is_on_time(Agency::CtaRail, 301));
+    assert!(is_on_time(Agency::CtaRail, -60));
+    assert!(!is_on_time(Agency::CtaRail, -61));
+  }
+
+  #[test]
+  fn metra_allows_five_fifty_nine() {
+    assert!(is_on_time(Agency::Metra, 359));
+    assert!(!is_on_time(Agency::Metra, 360));
+    assert!(!is_on_time(Agency::CtaRail, 359));
+  }
+
+  #[test]
+  fn delay_sign() {
+    let sched = Chicago.with_ymd_and_hms(2026, 12, 12, 8, 0, 0).unwrap();
+    let late = Chicago.with_ymd_and_hms(2026, 12, 12, 8, 2, 30).unwrap();
+    assert_eq!(delay_secs(sched, late), 150);
+    assert_eq!(delay_secs(late, sched), -150);
+  }
+
+  #[test]
+  fn agency_roundtrip() {
+    for a in Agency::ALL {
+      assert_eq!(Agency::parse(a.as_str()), Some(a));
+    }
+  }
+}

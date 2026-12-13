@@ -134,6 +134,19 @@ impl CtaGTFS {
     }
   }
 
+  /// Path to the cached GTFS zip, if a cache directory is in use.
+  pub fn cached_zip_path(&self) -> Option<std::path::PathBuf> {
+    self
+      .cache_dir
+      .as_ref()
+      .map(|dir| Path::new(dir).join("google_transit.zip"))
+  }
+
+  /// URL the CTA GTFS feed is downloaded from.
+  pub fn feed_url() -> &'static str {
+    GTFS_URL
+  }
+
   pub fn route_ids(&self) -> Vec<String> {
     self
       .gtfs_data

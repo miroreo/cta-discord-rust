@@ -10,6 +10,7 @@ pub mod autocomplete;
 pub mod broadcast;
 pub mod bus;
 pub mod get_train;
+pub mod ontime;
 pub mod ping;
 pub mod route_name;
 
@@ -26,6 +27,7 @@ pub async fn initialize(context: Context) {
       get_train::register(),
       bus::register(),
       arrivals::register(),
+      ontime::register(),
     ],
   )
   .await
