@@ -22,15 +22,47 @@ struct PositionTT {
   error_code: i32,
   #[serde(rename = "errNm")]
   error_name: Option<String>,
+  // Absent on API errors; a lone route is serialized as an object, not an array.
+  #[serde(default, deserialize_with = "one_or_many")]
   route: Vec<TTRoute>,
+}
+
+/// The Train Tracker JSON collapses single-element lists into a bare object.
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum OneOrMany<T> {
+    Many(Vec<T>),
+    One(T),
+  }
+  Ok(match OneOrMany::<T>::deserialize(deserializer)? {
+    OneOrMany::Many(v) => v,
+    OneOrMany::One(x) => vec![x],
+  })
+}
+
+fn route_from_api_code<'de, D>(deserializer: D) -> Result<LRouteCode, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let code = String::deserialize(deserializer)?;
+  LRouteCode::ALL
+    .into_iter()
+    .find(|c| c.api_code().eq_ignore_ascii_case(&code))
+    .ok_or_else(|| serde::de::Error::custom(format!("unknown route code '{code}'")))
 }
 
 #[serde_as]
 #[derive(Deserialize, Debug)]
 pub struct TTRoute {
-  #[serde(rename = "@name")]
+  /// The API reports lowercase codes ("red", "org"); parsed into the typed route.
+  #[serde(rename = "@name", deserialize_with = "route_from_api_code")]
   pub name: LRouteCode,
-  #[serde(rename = "train")]
+  #[serde(rename = "train", default, deserialize_with = "one_or_many")]
   pub trains: Vec<TTPosition>,
 }
 
@@ -89,7 +121,8 @@ struct ArrivalsTT {
   error_code: i32,
   #[serde(rename = "errNm")]
   error_name: Option<String>,
-  #[serde(rename = "eta")]
+  // One arrival comes back as a bare object, and none at all as a missing field.
+  #[serde(rename = "eta", default, deserialize_with = "one_or_many")]
   arrivals: Vec<TTArrival>,
 }
 
@@ -167,6 +200,47 @@ pub enum LRouteName {
   Brn,
 }
 
+impl LRouteCode {
+  pub const ALL: [LRouteCode; 8] = [
+    LRouteCode::Red,
+    LRouteCode::P,
+    LRouteCode::Y,
+    LRouteCode::Blue,
+    LRouteCode::Pink,
+    LRouteCode::G,
+    LRouteCode::Org,
+    LRouteCode::Brn,
+  ];
+
+  /// Code used by the Train Tracker API's `rt` parameter.
+  pub fn api_code(self) -> &'static str {
+    match self {
+      LRouteCode::Red => "red",
+      LRouteCode::P => "p",
+      LRouteCode::Y => "y",
+      LRouteCode::Blue => "blue",
+      LRouteCode::Pink => "pink",
+      LRouteCode::G => "g",
+      LRouteCode::Org => "org",
+      LRouteCode::Brn => "brn",
+    }
+  }
+
+  /// `route_id` used by the CTA GTFS feed.
+  pub fn gtfs_id(self) -> &'static str {
+    match self {
+      LRouteCode::Red => "Red",
+      LRouteCode::P => "P",
+      LRouteCode::Y => "Y",
+      LRouteCode::Blue => "Blue",
+      LRouteCode::Pink => "Pink",
+      LRouteCode::G => "G",
+      LRouteCode::Org => "Org",
+      LRouteCode::Brn => "Brn",
+    }
+  }
+}
+
 impl From<LRouteCode> for LRouteName {
   fn from(value: LRouteCode) -> Self {
     match value {
@@ -207,7 +281,10 @@ struct FollowTrainTT {
   error_code: i32,
   #[serde(rename = "errNm")]
   error_name: Option<String>,
-  position: Position,
+  // Both are absent when the run isn't active; a single eta is a bare object.
+  #[serde(default)]
+  position: Option<Position>,
+  #[serde(default, deserialize_with = "one_or_many")]
   eta: Vec<TTFollowEta>,
 }
 
@@ -371,8 +448,9 @@ impl TrainTracker {
   pub async fn positions(&self, rt: Vec<LRouteCode>) -> Result<Vec<TTRoute>, TrainTrackerError> {
     let routes: String = rt
       .iter()
-      .filter_map(|r| serde_json::ser::to_string(r).ok())
-      .fold(String::new(), |prev, r| format!("{prev}{r},"));
+      .map(|r| r.api_code())
+      .collect::<Vec<_>>()
+      .join(",");
     let resp_text = get(format!(
       "{}ttpositions.aspx?rt={routes}&key={}&outputType=JSON",
       Self::BASE_URL,
@@ -395,44 +473,60 @@ mod tests {
   // Note this useful idiom: importing names from outer (for mod tests) scope.
   use super::*;
 
+  const TRAIN: &str = r#"{"rn":"820","destSt":"30089","destNm":"Howard","trDr":"1","nextStaId":"40900","nextStpId":"30173","nextStaNm":"Howard","prdt":"2015-04-30T20:23:32","arrT":"2015-04-30T20:25:32","isApp":"1","isDly":"0","lat":"41.9","lon":"-87.6","heading":"357"}"#;
+
   #[test]
-  fn test_parse_arrival() {
-    assert_eq!(
-      serde_json::from_str::<TopLevelResponse<ArrivalsTT>>(
-        &"{ 
-    \"ctatt\":{ 
-        \"tmst\":\"2015-04-30T20:23:53\",
-        \"errCd\":\"0\",
-        \"errNm\":null,
-        \"eta\":[ 
-           { 
-               \"staId\":\"40960\",
-               \"stpId\":\"30185\",
-               \"staNm\":\"Pulaski\",
-               \"stpDe\":\"Service toward Loop\",
-               \"rn\":\"726\",
-               \"rt\":\"Org\",
-               \"destSt\":\"30182\",
-               \"destNm\":\"Loop\",
-               \"trDr\":\"1\",
-               \"prdt\":\"2015-04-30T20:23:32\",
-               \"arrT\":\"2015-04-30T20:25:32\",
-               \"isApp\":\"0\",
-               \"isSch\":\"0\",
-               \"isDly\":\"0\",
-               \"isFlt\":\"0\",
-               \"flags\":null,
-               \"lat\":\"41.78661\",
-               \"lon\":\"-87.73796\",
-               \"heading\":\"357\"
-           }
-        ]
-    }
-}"
-      )?
-      .ctatt
-      .arrivals,
-      vec![Arrival {}]
+  fn test_parse_positions_array_of_trains() {
+    let json = format!(
+      r#"{{"ctatt":{{"tmst":"2015-04-30T20:23:53","errCd":"0","errNm":null,"route":[{{"@name":"red","train":[{TRAIN},{TRAIN}]}}]}}}}"#
     );
+    let parsed = serde_json::from_str::<TopLevelResponse<PositionTT>>(&json).unwrap();
+    assert_eq!(parsed.ctatt.route.len(), 1);
+    assert_eq!(parsed.ctatt.route[0].name, LRouteCode::Red);
+    assert_eq!(parsed.ctatt.route[0].trains.len(), 2);
+    assert_eq!(parsed.ctatt.route[0].trains[0].run_number, 820);
+    assert!(parsed.ctatt.route[0].trains[0].is_approaching);
+  }
+
+  const ARRIVAL: &str = r#"{"staId":"40900","stpId":"30173","staNm":"Howard","stpDe":"Howard (Red Line Terminal Arrival)","rn":"822","rt":"Red","destSt":"30173","destNm":"Howard","trDr":"1","prdt":"2026-12-12T20:34:24","arrT":"2026-12-12T20:35:24","isApp":"1","isSch":"0","isDly":"0","isFlt":"0","flags":null,"lat":"42.01588","lon":"-87.66909","heading":"310"}"#;
+  const FOLLOW_ETA: &str = r#"{"staId":"40760","stpId":"30147","staNm":"Granville","stpDe":"Service toward Howard","rn":"817","rt":"Red Line","destSt":"30173","destNm":"Howard","trDr":"1","prdt":"2026-12-12T20:35:59","arrT":"2026-12-12T20:36:59","isApp":"1","isSch":"0","isDly":"0","isFlt":"0","flags":null}"#;
+
+  #[test]
+  fn test_parse_arrivals_list_single_and_none() {
+    let head = r#"{"ctatt":{"tmst":"2026-12-12T20:36:22","errCd":"0","errNm":null"#;
+    let list = format!(r#"{head},"eta":[{ARRIVAL},{ARRIVAL}]}}}}"#);
+    let single = format!(r#"{head},"eta":{ARRIVAL}}}}}"#);
+    let none = format!("{head}}}}}");
+    for (json, expected) in [(list, 2), (single, 1), (none, 0)] {
+      let parsed = serde_json::from_str::<TopLevelResponse<ArrivalsTT>>(&json).unwrap();
+      assert_eq!(parsed.ctatt.arrivals.len(), expected);
+    }
+  }
+
+  #[test]
+  fn test_parse_follow_single_eta_and_inactive_run() {
+    let head = r#"{"ctatt":{"tmst":"2026-12-12T20:36:21","errCd":"0","errNm":null"#;
+    let pos = r#""position":{"lat":"41.99","lon":"-87.65","heading":"356"}"#;
+    let single = format!(r#"{head},{pos},"eta":{FOLLOW_ETA}}}}}"#);
+    let parsed = serde_json::from_str::<TopLevelResponse<FollowTrainTT>>(&single).unwrap();
+    assert_eq!(parsed.ctatt.eta.len(), 1);
+    // A run that isn't active returns an error code with no position or eta.
+    let inactive = r#"{"ctatt":{"tmst":"2026-12-12T20:36:21","errCd":"502","errNm":"No data"}}"#;
+    let parsed = serde_json::from_str::<TopLevelResponse<FollowTrainTT>>(inactive).unwrap();
+    assert!(parsed.ctatt.eta.is_empty());
+  }
+
+  #[test]
+  fn test_parse_positions_single_train_and_empty_route() {
+    // A lone train and a lone route are serialized as bare objects; an idle route has no `train`.
+    let json = format!(
+      r#"{{"ctatt":{{"tmst":"2015-04-30T20:23:53","errCd":"0","errNm":null,"route":{{"@name":"red","train":{TRAIN}}}}}}}"#
+    );
+    let parsed = serde_json::from_str::<TopLevelResponse<PositionTT>>(&json).unwrap();
+    assert_eq!(parsed.ctatt.route[0].trains.len(), 1);
+
+    let json = r#"{"ctatt":{"tmst":"2015-04-30T20:23:53","errCd":"0","errNm":null,"route":[{"@name":"y"}]}}"#;
+    let parsed = serde_json::from_str::<TopLevelResponse<PositionTT>>(json).unwrap();
+    assert!(parsed.ctatt.route[0].trains.is_empty());
   }
 }

@@ -306,7 +306,7 @@ fn test_tablockid_to_garage() {
 #[test]
 fn test_garage_to_string() {
   assert_eq!(
-    String::from(Garage::Chicago.into()),
+    String::from(Garage::Chicago),
     String::from("Chicago Garage")
   )
 }

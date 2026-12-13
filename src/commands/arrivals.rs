@@ -142,6 +142,15 @@ async fn arrivals_command(ctx: &Context, search: &str) -> CreateInteractionRespo
     })
     .await;
   match predictions {
+    Ok(prds) if prds.is_empty() => {
+      return CreateInteractionResponseMessage::new().content(format!(
+        "No upcoming arrivals for {}.",
+        station
+          .name
+          .clone()
+          .unwrap_or_else(|| format!("Station ID {}", station.id))
+      ));
+    }
     Ok(prds) => {
       let arrivals: Vec<Arrival> = prds
         .into_iter()
