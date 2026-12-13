@@ -83,19 +83,50 @@ pub async fn drop_alerts_not_with_ids(
     .fetch_all(db)
     .await
 }
-pub async fn add_alert(
+/// Atomically claims an alert by inserting it. Returns `true` only for the caller
+/// that inserted the row, which is then responsible for posting it.
+pub async fn claim_alert(
   db: impl Executor<'_, Database = Postgres>,
-  alert: Alert,
-  publish_count: &i32,
-) -> Result<(), sqlx::Error>{
-  let impacted_services_value = alert.impacted_services.impacted_services.iter().map(|s| serde_json::to_value(s).unwrap()).collect::<Vec<_>>();
-  let result = sqlx::query!(
-    "INSERT INTO 
+  alert: &Alert,
+) -> Result<bool, sqlx::Error> {
+  let impacted_services_value = alert
+    .impacted_services
+    .impacted_services
+    .iter()
+    .map(|s| serde_json::to_value(s).unwrap())
+    .collect::<Vec<_>>();
+  let result = sqlx::query(
+    "INSERT INTO
       current_alerts(alert_id, headline, short_description, full_description, severity_score, severity_color, impact, tbd, major_alert, alert_url, impacted_services, published_to)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);", alert.id, alert.headline, alert.short_description, alert.full_description.inner, alert.severity_score, alert.severity_color, alert.impact, alert.tbd, alert.major_alert, alert.alert_url.inner, &impacted_services_value, publish_count
-  ).execute(db)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0)
+      ON CONFLICT (alert_id) DO NOTHING;",
+  )
+  .bind(alert.id)
+  .bind(&alert.headline)
+  .bind(&alert.short_description)
+  .bind(&alert.full_description.inner)
+  .bind(alert.severity_score)
+  .bind(&alert.severity_color)
+  .bind(&alert.impact)
+  .bind(alert.tbd)
+  .bind(alert.major_alert)
+  .bind(&alert.alert_url.inner)
+  .bind(&impacted_services_value)
+  .execute(db)
   .await?;
-  println!("Rows affected: {}", result.rows_affected());
+  Ok(result.rows_affected() == 1)
+}
+
+pub async fn set_alert_published_count(
+  db: impl Executor<'_, Database = Postgres>,
+  alert_id: i32,
+  publish_count: i32,
+) -> Result<(), sqlx::Error> {
+  sqlx::query("UPDATE current_alerts SET published_to = $2 WHERE alert_id = $1;")
+    .bind(alert_id)
+    .bind(publish_count)
+    .execute(db)
+    .await?;
   Ok(())
 }
 

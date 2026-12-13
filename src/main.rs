@@ -14,6 +14,7 @@ use serenity::all::{
 };
 use sqlx::{migrate, Pool, Postgres};
 use std::env;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serenity::async_trait;
@@ -38,12 +39,22 @@ impl serenity::prelude::TypeMapKey for CTAShared {
 
 // }
 
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 struct Handler;
 
 #[async_trait]
 impl EventHandler for Handler {
   async fn ready(&self, ctx: Context, r: Ready) {
     println!("Connected to Discord as {}", r.user.name);
+
+    // `ready` fires on every new gateway session (reconnects included). Only do
+    // one-time setup and spawn background tasks the first time, otherwise each
+    // reconnect adds another watcher loop and alerts get posted multiple times.
+    if STARTED.swap(true, Ordering::SeqCst) {
+      println!("Ready fired again (reconnect); skipping one-time startup.");
+      return;
+    }
 
     init_shared(&ctx).await;
     commands::initialize(ctx.clone()).await;

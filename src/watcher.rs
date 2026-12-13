@@ -1,10 +1,11 @@
-use std::thread::sleep;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveTime;
 use serenity::all::{ChannelId, Context, CreateEmbed, CreateEmbedAuthor, CreateMessage, Timestamp};
 use sqlx::{Executor, Postgres};
 use thiserror::Error;
+use tokio::time::{interval, MissedTickBehavior};
 
 use crate::{
   cta::{
@@ -12,7 +13,7 @@ use crate::{
     alerts::{Alert, AlertsOptions},
   },
   db::{self, DBAlert},
-  CTAShared,
+  CTAShared, CTASharedData,
 };
 
 static ALERTS_ICON_URL: &str = "https://www.transitchicago.com/assets/1/16/DimRiderToolDesktop/quick-link-4.png?14576";
@@ -20,14 +21,27 @@ static ALERTS_ICON_URL: &str = "https://www.transitchicago.com/assets/1/16/DimRi
 pub async fn watch(ctx: Context) {
   static INTERVAL_SECS: u64 = 10;
   println!("Alert watcher task spawned. Polling every {INTERVAL_SECS} seconds.");
+  let mut ticker = interval(Duration::from_secs(INTERVAL_SECS));
+  ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
   loop {
+    ticker.tick().await;
     check(ctx.clone()).await;
-    sleep(Duration::from_secs(INTERVAL_SECS));
   }
 }
+
+/// Clone the shared data handle so the TypeMap read lock isn't held across awaits.
+async fn shared(ctx: &Context) -> Arc<CTASharedData> {
+  ctx
+    .data
+    .read()
+    .await
+    .get::<CTAShared>()
+    .expect("no shared data")
+    .clone()
+}
+
 async fn check(ctx: Context) {
-  let data = ctx.data.read().await;
-  let data = data.get::<CTAShared>().expect("no shared data");
+  let data = shared(&ctx).await;
   let alerts = cta::alerts::get_alerts(AlertsOptions {
     route_ids: ["red", "blue", "g", "org", "brn", "p", "pink", "y"]
       .iter()
@@ -61,7 +75,9 @@ async fn check(ctx: Context) {
             //   println!("{} updated alerts found!", updated_alerts.len());
             // }
             for a in &untracked_alerts {
-              let _ = trigger(&ctx, a.clone()).await;
+              if let Err(e) = trigger(&ctx, a.clone()).await {
+                println!("Error publishing alert {}: {e}", a.id);
+              }
             }
 
           }
@@ -133,8 +149,14 @@ pub enum PublishError {
 }
 
 async fn trigger(ctx: &Context, alert: Alert) -> Result<(), PublishError> {
-  let data = ctx.data.read().await;
-  let data = data.get::<CTAShared>().expect("no shared data");
+  let data = shared(ctx).await;
+  let alert_id = alert.id;
+
+  // Claim the alert first: only the caller that inserts the row may post it.
+  // This makes check-then-post atomic even if two watchers ever overlap.
+  if !db::claim_alert(&data.db, &alert).await? {
+    return Ok(());
+  }
   let mut publish_count = 0;
   let start_time: i64 = match alert.event_start {
     cta::alerts::DateOrDateTime::DateTime(naive_date_time) => naive_date_time
@@ -164,8 +186,7 @@ async fn trigger(ctx: &Context, alert: Alert) -> Result<(), PublishError> {
       };
     }
   };
-  // save alert to database
-  let _ = db::add_alert(&data.db, alert, &publish_count).await;
+  db::set_alert_published_count(&data.db, alert_id, publish_count).await?;
 
   Ok(())
 }
