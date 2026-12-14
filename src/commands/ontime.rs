@@ -23,7 +23,7 @@ pub async fn run<'a>(
   };
   let period = string_option(options, "period")
     .and_then(Period::parse)
-    .unwrap_or(Period::Yesterday);
+    .unwrap_or(Period::Today);
 
   let db = {
     let data = ctx.data.read().await;

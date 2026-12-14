@@ -19,11 +19,14 @@ struct GetTimeResponse {
 
 #[derive(Deserialize, Debug)]
 struct GetVehiclesResponse {
+  /// Absent when no vehicle is running (the API sends an `error` list instead).
+  #[serde(default)]
   vehicle: Vec<Vehicle>,
 }
 
 #[derive(Deserialize, Debug)]
 struct GetPredictionsResponse {
+  #[serde(default)]
   prd: Vec<Prediction>,
 }
 

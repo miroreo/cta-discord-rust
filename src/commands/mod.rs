@@ -13,6 +13,7 @@ pub mod get_train;
 pub mod ontime;
 pub mod ping;
 pub mod route_name;
+pub mod subscribe;
 
 pub struct BotCommand {}
 
@@ -28,6 +29,7 @@ pub async fn initialize(context: Context) {
       bus::register(),
       arrivals::register(),
       ontime::register(),
+      subscribe::register(),
     ],
   )
   .await

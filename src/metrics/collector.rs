@@ -9,6 +9,7 @@ use chrono::{DateTime, TimeZone};
 use chrono_tz::{America::Chicago, Tz};
 use tokio::time::{interval, MissedTickBehavior};
 
+use super::pins;
 use super::schedule::{Anchor, RailSchedule};
 use super::{record_observation, Agency, Observation};
 use crate::cta::gtfs::CtaGTFS;
@@ -102,17 +103,37 @@ impl ArrivalTracker {
   }
 }
 
-async fn parse_rail_schedule(bytes: Vec<u8>) -> Result<RailSchedule, String> {
-  tokio::task::spawn_blocking(move || RailSchedule::from_zip(Cursor::new(bytes)))
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+/// Which part of CTA's GTFS feed to load: GTFS route type, optionally only some route ids.
+#[derive(Clone)]
+pub struct ScheduleScope {
+  pub route_type: u8,
+  pub only_routes: Option<std::collections::HashSet<String>>,
 }
 
-/// Loads the rail schedule, preferring the on-disk GTFS cache but only if it still covers today.
+async fn parse_schedule(bytes: Vec<u8>, scope: ScheduleScope) -> Result<RailSchedule, String> {
+  tokio::task::spawn_blocking(move || {
+    RailSchedule::from_zip_with(Cursor::new(bytes), scope.route_type, scope.only_routes.as_ref())
+  })
+  .await
+  .map_err(|e| e.to_string())?
+  .map_err(|e| e.to_string())
+}
+
+async fn load_rail_schedule(force_download: bool) -> Result<RailSchedule, String> {
+  load_cta_schedule(
+    force_download,
+    ScheduleScope { route_type: super::schedule::GTFS_ROUTE_TYPE_SUBWAY, only_routes: None },
+  )
+  .await
+}
+
+/// Loads a CTA schedule, preferring the on-disk GTFS cache but only if it still covers today.
 /// The bot never refreshes that cache on its own, so an expired one is replaced with a fresh
 /// download (and written back so the next start is current too).
-async fn load_rail_schedule(force_download: bool) -> Result<RailSchedule, String> {
+pub async fn load_cta_schedule(
+  force_download: bool,
+  scope: ScheduleScope,
+) -> Result<RailSchedule, String> {
   let today = chrono::Utc::now().with_timezone(&Chicago).date_naive();
   let cache_path = std::env::var("CACHE_DIRECTORY")
     .ok()
@@ -120,7 +141,7 @@ async fn load_rail_schedule(force_download: bool) -> Result<RailSchedule, String
 
   if let Some(path) = cache_path.as_ref().filter(|p| !force_download && p.exists()) {
     let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
-    match parse_rail_schedule(bytes).await {
+    match parse_schedule(bytes, scope.clone()).await {
       Ok(s) if s.valid_through().is_some_and(|d| d >= today) => return Ok(s),
       Ok(_) => println!("OTP: cached GTFS has expired; downloading a fresh copy."),
       Err(e) => println!("OTP: cached GTFS unreadable ({e}); downloading a fresh copy."),
@@ -136,7 +157,7 @@ async fn load_rail_schedule(force_download: bool) -> Result<RailSchedule, String
     .await
     .map_err(|e| e.to_string())?
     .to_vec();
-  let schedule = parse_rail_schedule(bytes.clone()).await?;
+  let schedule = parse_schedule(bytes.clone(), scope).await?;
   if let Some(path) = cache_path {
     if let Err(e) = tokio::fs::write(&path, &bytes).await {
       println!("OTP: couldn't update GTFS cache: {e}");
@@ -167,6 +188,36 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
   // run -> when it was last in the feed. Brief dropouts don't make a run "new" again.
   let mut last_seen: HashMap<i32, DateTime<Tz>> = HashMap::new();
   let mut seeded = false;
+  // Pins are stored in the database so a restart doesn't lose them.
+  match pins::load(&shared.db, Agency::CtaRail, RUN_FORGET_SECS).await {
+    Ok(stored) => {
+      for p in &stored {
+        if let (Ok(run), Ok(stop)) = (p.run_key.parse::<i32>(), p.pinned_stop.parse::<i32>()) {
+          anchors.insert(
+            run,
+            (Anchor { trip_id: p.trip_id.clone(), service_date: p.service_date }, stop),
+          );
+        }
+      }
+      println!("OTP: restored {} rail pins from the database.", anchors.len());
+    }
+    Err(e) => println!("OTP: couldn't load saved rail pins: {e}"),
+  }
+  // Runs seen recently, pinned or not. If we were running a moment ago, a run missing from this
+  // list is genuinely new; otherwise it may have been running for a while, so skip the first poll.
+  match pins::load_seen(&shared.db, Agency::CtaRail, RUN_FORGET_SECS).await {
+    Ok(seen) => {
+      let times: Vec<_> = seen.iter().map(|(_, t)| *t).collect();
+      seeded = pins::recently_active(&times, chrono::Utc::now(), 2 * RAIL_POLL_SECS as i64);
+      for (key, at) in seen {
+        if let Ok(run) = key.parse::<i32>() {
+          last_seen.insert(run, at.with_timezone(&Chicago));
+        }
+      }
+      println!("OTP: restored {} seen rail runs (resuming: {seeded}).", last_seen.len());
+    }
+    Err(e) => println!("OTP: couldn't load seen rail runs: {e}"),
+  }
   let mut ticker = interval(Duration::from_secs(RAIL_POLL_SECS));
   ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
   loop {
@@ -227,6 +278,17 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
         if anchor.is_some() { "anchored" } else { "no scheduled trip nearby, skipped" }
       );
       if let Some(a) = anchor {
+        let pin = pins::StoredPin {
+          run_key: s.run.to_string(),
+          trip_id: a.trip_id.clone(),
+          service_date: a.service_date,
+          route_id: s.route.gtfs_id().to_string(),
+          pinned_stop: stop.clone(),
+          last_seen: now.to_utc(),
+        };
+        if let Err(e) = pins::save(&shared.db, Agency::CtaRail, &pin).await {
+          println!("OTP: couldn't save rail pin: {e}");
+        }
         anchors.insert(s.run, (a, s.next_stop));
         newly_anchored += 1;
       }
@@ -234,6 +296,7 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
     seeded = true;
 
     let train_count = sightings.len();
+    let seen_runs: Vec<i32> = sightings.iter().map(|s| s.run).collect();
     let arrivals = tracker.update(now, sightings);
     let (mut scored, mut stored) = (0, 0);
     for a in &arrivals {
@@ -261,6 +324,13 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
         // The run turns around and starts a new trip: treat its next sighting as a new run.
         anchors.remove(&a.run);
         last_seen.remove(&a.run);
+        let key = a.run.to_string();
+        if let Err(e) = pins::delete(&shared.db, Agency::CtaRail, &key).await {
+          println!("OTP: couldn't delete rail pin: {e}");
+        }
+        if let Err(e) = pins::forget_seen(&shared.db, Agency::CtaRail, &key).await {
+          println!("OTP: couldn't forget rail run: {e}");
+        }
       }
       let Some(obs) = obs else { continue };
       // A huge gap means we pinned the wrong trip (or the train was taken out of service).
@@ -277,6 +347,21 @@ pub async fn run_cta_rail(shared: Arc<CTASharedData>) {
     // Forget runs that have been out of the feed for a while.
     last_seen.retain(|_, seen| (now - *seen).num_seconds() < RUN_FORGET_SECS);
     anchors.retain(|run, _| last_seen.contains_key(run));
+    // Keep the saved pins in step: refresh the runs still in the feed, drop the ones long gone.
+    let live: Vec<String> = seen_runs.iter().filter(|r| anchors.contains_key(r)).map(ToString::to_string).collect();
+    if let Err(e) = pins::touch(&shared.db, Agency::CtaRail, &live, now.to_utc()).await {
+      println!("OTP: couldn't refresh rail pins: {e}");
+    }
+    if let Err(e) = pins::prune(&shared.db, Agency::CtaRail, RUN_FORGET_SECS).await {
+      println!("OTP: couldn't prune rail pins: {e}");
+    }
+    let all: Vec<String> = seen_runs.iter().map(ToString::to_string).collect();
+    if let Err(e) = pins::mark_seen(&shared.db, Agency::CtaRail, &all, now.to_utc()).await {
+      println!("OTP: couldn't record seen rail runs: {e}");
+    }
+    if let Err(e) = pins::prune_seen(&shared.db, Agency::CtaRail, RUN_FORGET_SECS).await {
+      println!("OTP: couldn't prune seen rail runs: {e}");
+    }
 
     if !arrivals.is_empty() || newly_anchored > 0 {
       println!(

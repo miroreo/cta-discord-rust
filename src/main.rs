@@ -71,6 +71,7 @@ impl EventHandler for Handler {
       .clone();
     tokio::spawn(metrics::collector::run_cta_rail(shared.clone()));
     tokio::spawn(metrics::metra::run(shared.db.clone()));
+    tokio::spawn(metrics::bus::run(shared.clone()));
     tokio::spawn(metrics::daily::run(shared, ctx.http.clone()));
   }
   // async fn message(&self, ctx: Context, msg: Message) {
@@ -96,6 +97,7 @@ impl EventHandler for Handler {
         }
         "alerts" => Some(commands::alerts::run(&ctx, &command.data.options()).await),
         "ontime" => Some(commands::ontime::run(&ctx, &command.data.options()).await),
+        "subscribe" => Some(commands::subscribe::run(&ctx, &command).await),
         _ => {
           Some(CreateInteractionResponseMessage::new().content("not implemented yet.".to_string()))
         }
@@ -111,7 +113,9 @@ impl EventHandler for Handler {
     }
     // Check if it's one of the special cases where
     if let Interaction::Component(component) = interaction.clone() {
-      let content = if component
+      let content = if component.data.custom_id.as_str().starts_with("subscribe:") {
+        Some(commands::subscribe::component(&ctx, &component).await)
+      } else if component
         .data
         .custom_id
         .as_str()

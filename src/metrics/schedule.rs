@@ -142,13 +142,23 @@ impl RailSchedule {
     reader: R,
     route_type: u8,
   ) -> Result<Self, ScheduleError> {
+    Self::from_zip_with(reader, route_type, None)
+  }
+
+  /// Like `from_zip_for_route_type`, optionally limited to the given route ids (a whole bus
+  /// network is millions of stop times, so buses load only the routes being tracked).
+  pub fn from_zip_with<R: Read + Seek>(
+    reader: R,
+    route_type: u8,
+    only_routes: Option<&HashSet<String>>,
+  ) -> Result<Self, ScheduleError> {
     let mut zip = zip::ZipArchive::new(reader)?;
     let mut schedule = RailSchedule::default();
 
     let mut rail_routes: HashSet<String> = HashSet::new();
     for row in csv_reader(zip.by_name("routes.txt")?).deserialize::<RouteRow>() {
       let row = row?;
-      if row.route_type == route_type {
+      if row.route_type == route_type && only_routes.is_none_or(|r| r.contains(&row.route_id)) {
         rail_routes.insert(row.route_id);
       }
     }

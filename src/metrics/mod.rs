@@ -1,9 +1,11 @@
 //! On-time performance (OTP) metrics derived from schedule adherence:
 //! observed arrivals from realtime feeds compared against the GTFS schedule.
 
+pub mod bus;
 pub mod collector;
 pub mod daily;
 pub mod metra;
+pub mod pins;
 pub mod report;
 pub mod schedule;
 

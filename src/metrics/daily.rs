@@ -68,8 +68,7 @@ async fn target_channels(db: impl Executor<'_, Database = Postgres>) -> Result<V
   sqlx::query_as::<_, (i64, i64)>(
     "SELECT g.guild_id, COALESCE(o.channel_id, g.alert_channel) AS channel_id
      FROM guilds g LEFT JOIN otp_guilds o ON o.guild_id = g.guild_id
-     WHERE g.has_alerts = true
-       AND COALESCE(o.enabled, true)
+     WHERE COALESCE(o.enabled, g.has_alerts, false)
        AND COALESCE(o.channel_id, g.alert_channel) IS NOT NULL;",
   )
   .fetch_all(db)
