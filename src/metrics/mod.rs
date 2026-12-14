@@ -3,6 +3,7 @@
 
 pub mod collector;
 pub mod daily;
+pub mod metra;
 pub mod report;
 pub mod schedule;
 

@@ -18,6 +18,9 @@ use chrono_tz::{America::Chicago, Tz};
 use serde::Deserialize;
 use thiserror::Error;
 
+pub const GTFS_ROUTE_TYPE_SUBWAY: u8 = 1;
+pub const GTFS_ROUTE_TYPE_RAIL: u8 = 2;
+
 /// A run is only anchored to a trip scheduled within this of the observed arrival time.
 const MAX_ANCHOR_DISTANCE_SECS: i64 = 15 * 60;
 
@@ -129,19 +132,30 @@ fn csv_reader<R: Read>(r: R) -> csv::Reader<R> {
 }
 
 impl RailSchedule {
+  /// CTA rail ("L") schedule: GTFS route type 1.
   pub fn from_zip<R: Read + Seek>(reader: R) -> Result<Self, ScheduleError> {
+    Self::from_zip_for_route_type(reader, GTFS_ROUTE_TYPE_SUBWAY)
+  }
+
+  /// Loads the trips of every route with the given GTFS `route_type` (1 = subway, 2 = commuter rail).
+  pub fn from_zip_for_route_type<R: Read + Seek>(
+    reader: R,
+    route_type: u8,
+  ) -> Result<Self, ScheduleError> {
     let mut zip = zip::ZipArchive::new(reader)?;
     let mut schedule = RailSchedule::default();
 
     let mut rail_routes: HashSet<String> = HashSet::new();
     for row in csv_reader(zip.by_name("routes.txt")?).deserialize::<RouteRow>() {
       let row = row?;
-      if row.route_type == 1 {
+      if row.route_type == route_type {
         rail_routes.insert(row.route_id);
       }
     }
     if rail_routes.is_empty() {
-      return Err(ScheduleError::Invalid("no rail routes found".into()));
+      return Err(ScheduleError::Invalid(format!(
+        "no routes of type {route_type} found"
+      )));
     }
 
     for row in csv_reader(zip.by_name("calendar.txt")?).deserialize::<CalendarRow>() {
@@ -312,6 +326,12 @@ impl RailSchedule {
       }
     }
     best.map(|(_, a)| a)
+  }
+
+  /// Whether the schedule contains `trip_id`. For feeds whose realtime trip ids match GTFS exactly
+  /// (Metra), a trip can be scored directly with `Anchor { trip_id, service_date }`, no matching.
+  pub fn knows_trip(&self, trip_id: &str) -> bool {
+    self.trips.contains_key(trip_id)
   }
 
   /// Scheduled time of the anchored trip at `stop_id`, if the trip serves that stop.
