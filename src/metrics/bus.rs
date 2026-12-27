@@ -82,8 +82,13 @@ pub fn score(
   pinned_stop: &str,
   a: &Arrived,
 ) -> Option<Observation> {
-  // The pinning stop was matched by nearest time, so it says nothing about delay.
-  if a.stop_id == pinned_stop || schedule.route_of(anchor) != Some(route) {
+  // The pinning stop was matched by nearest time, so it says nothing about delay. Only timepoints
+  // are held to the schedule: CTA interpolates times for every other stop, and buses routinely
+  // run ahead of those.
+  if a.stop_id == pinned_stop
+    || schedule.route_of(anchor) != Some(route)
+    || !schedule.is_timepoint(route, &a.stop_id)
+  {
     return None;
   }
   let scheduled = schedule.scheduled_at(anchor, &a.stop_id)?;

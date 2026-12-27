@@ -109,6 +109,27 @@ pub struct RailSchedule {
   trips: HashMap<String, TripSchedule>,
   /// (route_id, stop_id) -> trips that serve the stop. Platform stop ids are direction-specific.
   by_stop: HashMap<(String, String), Vec<String>>,
+  /// (route_id, stop_id) pairs that look like real timepoints. CTA's bus schedule interpolates a
+  /// time for every stop, and only timepoints are held to the schedule, so only they can be scored.
+  timepoints: HashSet<(String, String)>,
+}
+
+/// A stop needs this many trips on a route before it can be judged a timepoint.
+const MIN_TRIPS_FOR_TIMEPOINT: u32 = 10;
+/// Interpolated times land on a whole minute rarely (a few percent of trips); timepoints do so on
+/// most trips. This is the share of a route's trips at a stop that must be on a whole minute.
+const TIMEPOINT_WHOLE_MINUTE_SHARE: f64 = 0.4;
+
+/// `counts`: (route, stop) -> (trips with a time there, of which on a whole minute).
+fn timepoints_from(counts: &HashMap<(String, String), (u32, u32)>) -> HashSet<(String, String)> {
+  counts
+    .iter()
+    .filter(|(_, (total, whole))| {
+      *total >= MIN_TRIPS_FOR_TIMEPOINT
+        && f64::from(*whole) >= TIMEPOINT_WHOLE_MINUTE_SHARE * f64::from(*total)
+    })
+    .map(|(key, _)| key.clone())
+    .collect()
 }
 
 /// "HH:MM:SS" where HH may exceed 23 for trips running past midnight.
@@ -213,6 +234,7 @@ impl RailSchedule {
       }
     }
 
+    let mut whole_minute: HashMap<(String, String), (u32, u32)> = HashMap::new();
     for row in csv_reader(zip.by_name("stop_times.txt")?).deserialize::<StopTimeRow>() {
       let row = row?;
       let Some((route_id, service_id)) = rail_trips.get(&row.trip_id) else {
@@ -221,6 +243,11 @@ impl RailSchedule {
       let Some(secs) = parse_gtfs_time(&row.arrival_time) else {
         continue;
       };
+      let counted = whole_minute
+        .entry((route_id.clone(), row.stop_id.clone()))
+        .or_insert((0, 0));
+      counted.0 += 1;
+      counted.1 += u32::from(secs % 60 == 0);
       let trip = schedule
         .trips
         .entry(row.trip_id)
@@ -241,6 +268,7 @@ impl RailSchedule {
       trip.stops.entry(row.stop_id).or_insert(secs);
     }
 
+    schedule.timepoints = timepoints_from(&whole_minute);
     schedule.build_index();
     Ok(schedule)
   }
@@ -338,6 +366,13 @@ impl RailSchedule {
     best.map(|(_, a)| a)
   }
 
+  /// Whether `stop_id` looks like a real timepoint on `route_id` (see `timepoints`).
+  pub fn is_timepoint(&self, route_id: &str, stop_id: &str) -> bool {
+    self
+      .timepoints
+      .contains(&(route_id.to_string(), stop_id.to_string()))
+  }
+
   /// Whether the schedule contains `trip_id`. For feeds whose realtime trip ids match GTFS exactly
   /// (Metra), a trip can be scored directly with `Anchor { trip_id, service_date }`, no matching.
   pub fn knows_trip(&self, trip_id: &str) -> bool {
@@ -402,6 +437,20 @@ mod tests {
 
   fn at(d: u32, h: u32, m: u32, sec: u32) -> DateTime<Tz> {
     Chicago.with_ymd_and_hms(2026, 12, d, h, m, sec).unwrap()
+  }
+
+  #[test]
+  fn timepoints_are_stops_scheduled_on_whole_minutes_for_many_trips() {
+    let counts = HashMap::from([
+      (("22".to_string(), "tp".to_string()), (100, 70)),
+      (("22".to_string(), "interpolated".to_string()), (100, 3)),
+      (("22".to_string(), "rare".to_string()), (5, 5)),
+    ]);
+    let tps = timepoints_from(&counts);
+    assert!(tps.contains(&("22".to_string(), "tp".to_string())));
+    assert!(!tps.contains(&("22".to_string(), "interpolated".to_string())));
+    // Too few trips to say.
+    assert!(!tps.contains(&("22".to_string(), "rare".to_string())));
   }
 
   #[test]

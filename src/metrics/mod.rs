@@ -5,6 +5,7 @@ pub mod bus;
 pub mod collector;
 pub mod daily;
 pub mod metra;
+pub mod pace;
 pub mod pins;
 pub mod report;
 pub mod schedule;
