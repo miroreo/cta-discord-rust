@@ -9,7 +9,7 @@ use serenity::all::{ChannelId, CreateEmbed, CreateEmbedFooter, CreateMessage, Ht
 use sqlx::{Executor, Postgres};
 use tokio::time::{interval, MissedTickBehavior};
 
-use super::report::{format_summary, summarize};
+use super::report::full_report;
 use super::Agency;
 use crate::CTASharedData;
 
@@ -79,14 +79,13 @@ async fn target_channels(db: impl Executor<'_, Database = Postgres>) -> Result<V
 async fn build_embeds(shared: &CTASharedData, date: NaiveDate) -> Result<Vec<CreateEmbed>, sqlx::Error> {
   let mut embeds = Vec::new();
   for agency in Agency::ALL {
-    let rows = summarize(&shared.db, agency, date, date).await?;
-    if rows.is_empty() {
+    let Some(text) = full_report(&shared.db, agency, date, date).await? else {
       continue;
-    }
+    };
     embeds.push(
       CreateEmbed::new()
         .title(format!("{} on-time performance", agency.display_name()))
-        .description(format_summary(agency, &rows))
+        .description(text)
         .footer(CreateEmbedFooter::new(format!(
           "{} · estimated from realtime data vs. the schedule",
           date.format("%A, %B %-d")

@@ -5,6 +5,7 @@ pub mod collector;
 pub mod cta_rt;
 pub mod daily;
 pub mod grid;
+pub mod headway;
 pub mod metra;
 pub mod pace;
 pub mod report;

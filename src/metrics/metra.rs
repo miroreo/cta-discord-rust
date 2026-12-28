@@ -43,6 +43,8 @@ const SCHEDULE_RETRY: Duration = Duration::from_secs(60 * 60);
 /// A stop that leaves the feed while its prediction is still further out than this was skipped or
 /// cancelled rather than reached.
 const MAX_EARLY_DROP_SECS: i64 = 3 * 60;
+/// A prediction that was already this far in the past when last seen is stale (see `passed`).
+const MAX_STALE_PREDICTION_SECS: i64 = 90;
 /// A delay this large means the data is wrong (or the train was annulled), not that it is late.
 const MAX_PLAUSIBLE_DELAY_SECS: i32 = 90 * 60;
 const SCHEDULE_REL_SKIPPED: i32 = 1;
@@ -190,6 +192,12 @@ impl ArrivalTracker {
     now: DateTime<Utc>,
   ) {
     if (predicted - now).num_seconds() > MAX_EARLY_DROP_SECS {
+      return;
+    }
+    // A stop still listed well after its predicted time hadn't been reached, or the feed hadn't
+    // caught up. Either way its last prediction says nothing about when the vehicle got there, and
+    // clamping it would just record the poll time.
+    if (seen - predicted).num_seconds() > MAX_STALE_PREDICTION_SECS {
       return;
     }
     out.push(Arrived {
@@ -414,6 +422,15 @@ mod tests {
     // S1 vanished at 19:01:00 though it was predicted for 19:02: it can't have happened later than now.
     let out = t.update(utc(19, 1, 0), vec![feed("A", &[("S2", utc(19, 9, 0))])]);
     assert_eq!(out[0].at, utc(19, 1, 0));
+  }
+
+  #[test]
+  fn a_prediction_already_stale_when_last_seen_is_not_an_arrival() {
+    let mut t = ArrivalTracker::default();
+    // At 19:10 the stop is still listed with a prediction for 19:05: the vehicle clearly hasn't
+    // been through at that time, so when it later drops off there is no arrival time to record.
+    t.update(utc(19, 10, 0), vec![feed("A", &[("S1", utc(19, 5, 0)), ("S2", utc(19, 30, 0))])]);
+    assert!(t.update(utc(19, 12, 0), vec![feed("A", &[("S2", utc(19, 30, 0))])]).is_empty());
   }
 
   #[test]

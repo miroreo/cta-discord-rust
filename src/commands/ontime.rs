@@ -1,4 +1,4 @@
-use crate::metrics::report::{format_summary, summarize, Period};
+use crate::metrics::report::{full_report, Period};
 use crate::metrics::Agency;
 use crate::CTAShared;
 use serenity::all::{
@@ -30,11 +30,11 @@ pub async fn run<'a>(
     data.get::<CTAShared>().expect("no shared data").db.clone()
   };
   let (from, to) = period.date_range();
-  match summarize(&db, agency, from, to).await {
-    Ok(rows) => CreateInteractionResponseMessage::new().embed(
+  match full_report(&db, agency, from, to).await {
+    Ok(text) => CreateInteractionResponseMessage::new().embed(
       CreateEmbed::new()
         .title(format!("{} on-time performance", agency.display_name()))
-        .description(format_summary(agency, &rows))
+        .description(text.unwrap_or_else(|| "No observations recorded for this period.".to_string()))
         .footer(serenity::all::CreateEmbedFooter::new(format!(
           "{} · estimated from realtime data vs. the schedule",
           period.label()

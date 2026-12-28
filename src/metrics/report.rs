@@ -113,7 +113,30 @@ fn format_delay(secs: f64) -> String {
   format!("{sign}{}:{:02}", abs / 60, abs % 60)
 }
 
-/// Overall figure (all routes combined) plus one line per route.
+/// Embeds are capped at 4,096 characters, so a long route list shows only its worst routes.
+const MAX_ROUTES_SHOWN: usize = 15;
+/// A route needs this many data points to be ranked among the worst (one bad arrival isn't a trend).
+const MIN_OBSERVATIONS_TO_RANK: i64 = 10;
+
+/// All rows when there are few; otherwise the worst-scoring well-sampled ones. Also returns how
+/// many rows were left out.
+pub(super) fn worst_routes<T>(
+  rows: &[T],
+  score: impl Fn(&T) -> f64,
+  samples: impl Fn(&T) -> i64,
+) -> (Vec<&T>, usize) {
+  let mut shown: Vec<&T> = rows.iter().collect();
+  if shown.len() <= MAX_ROUTES_SHOWN {
+    return (shown, 0);
+  }
+  shown.retain(|r| samples(r) >= MIN_OBSERVATIONS_TO_RANK);
+  shown.sort_by(|a, b| score(a).total_cmp(&score(b)));
+  shown.truncate(MAX_ROUTES_SHOWN);
+  let left_out = rows.len() - shown.len();
+  (shown, left_out)
+}
+
+/// Overall figure (all routes combined) plus a line per route (the worst ones when there are many).
 pub fn format_summary(agency: Agency, rows: &[RouteSummary]) -> String {
   if rows.is_empty() {
     return "No observations recorded for this period.".to_string();
@@ -122,7 +145,8 @@ pub fn format_summary(agency: Agency, rows: &[RouteSummary]) -> String {
   let on_time: i64 = rows.iter().map(|r| r.on_time).sum();
   let overall = on_time as f64 * 100.0 / total as f64;
   let mut out = format!("**Overall: {overall:.1}% on time** ({total} observations)\n\n");
-  for r in rows {
+  let (shown, left_out) = worst_routes(rows, RouteSummary::on_time_pct, |r| r.total);
+  for r in shown {
     out.push_str(&format!(
       "**{}** — {:.1}% on time, avg {} ({} obs)\n",
       route_display_name(agency, &r.route_id),
@@ -131,7 +155,39 @@ pub fn format_summary(agency: Agency, rows: &[RouteSummary]) -> String {
       r.total
     ));
   }
+  if left_out > 0 {
+    out.push_str(&format!("\n…and {left_out} more routes (showing the lowest on-time).\n"));
+  }
   out
+}
+
+/// Discord rejects an embed description longer than this.
+const MAX_DESCRIPTION_CHARS: usize = 4000;
+
+/// The full report text for one agency: on-time performance, plus headways where the agency has
+/// frequent service. `None` when there are no observations at all.
+pub async fn full_report(
+  db: &sqlx::Pool<Postgres>,
+  agency: Agency,
+  from: NaiveDate,
+  to: NaiveDate,
+) -> Result<Option<String>, sqlx::Error> {
+  let rows = summarize(db, agency, from, to).await?;
+  if rows.is_empty() {
+    return Ok(None);
+  }
+  let mut text = format_summary(agency, &rows);
+  // The headway section is an extra: a failed query shouldn't hide the on-time figures.
+  match super::headway::summarize(db, agency, from, to).await {
+    Ok(gaps) => {
+      if let Some(section) = super::headway::format_headways(agency, &gaps) {
+        text.push_str("\n\n");
+        text.push_str(&section);
+      }
+    }
+    Err(e) => println!("OTP: headway query failed: {e}"),
+  }
+  Ok(Some(text.chars().take(MAX_DESCRIPTION_CHARS).collect()))
 }
 
 #[cfg(test)]
