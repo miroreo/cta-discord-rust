@@ -44,7 +44,7 @@ pub async fn initialize(context: Context) {
         .collect::<Vec<GuildId>>();
       for id in ids {
         if let Err(why) = id
-          .set_commands(&context.http, vec![broadcast::register()])
+          .set_commands(&context.http, vec![broadcast::register(), subscribe::register_for()])
           .await
         {
           println!(

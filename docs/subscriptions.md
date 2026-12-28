@@ -28,6 +28,21 @@ uses old ids and does nothing; run `/subscribe` again.
 
 Code: `src/commands/subscribe.rs`.
 
+## `/subscribe-for` (bot owner)
+
+An admin command, registered only in the `ADMIN_GUILDS` servers like `/broadcast`. It works only for the
+owner of the Discord application (checked on every call). Options:
+
+- `server` (required): the server ID. The bot must be in it.
+- `feed`: one of the five feeds.
+- `channel`: a channel ID in that server. Sets the feed there, with the same "can the bot post?" check
+  and note as `/subscribe`. A channel from a different server is rejected.
+- `off`: turns the feed off.
+
+With neither `channel` nor `off` it only shows that server's subscriptions. Changes are logged.
+The panel's own menus can't do this: a channel menu lists the channels of the server it is posted in,
+so the owner would only ever see the admin server's channels. Code: `run_for` in `src/commands/subscribe.rs`.
+
 ## Storage
 
 - **Alerts** use the existing `guilds` columns: `alert_channel` is the channel and `has_alerts` is on/off.

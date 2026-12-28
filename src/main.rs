@@ -98,6 +98,7 @@ impl EventHandler for Handler {
         "alerts" => Some(commands::alerts::run(&ctx, &command.data.options()).await),
         "ontime" => Some(commands::ontime::run(&ctx, &command.data.options()).await),
         "subscribe" => Some(commands::subscribe::run(&ctx, &command).await),
+        "subscribe-for" => Some(commands::subscribe::run_for(&ctx, &command).await),
         _ => {
           Some(CreateInteractionResponseMessage::new().content("not implemented yet.".to_string()))
         }
