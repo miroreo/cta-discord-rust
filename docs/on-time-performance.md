@@ -132,6 +132,7 @@ the right, and the overall figure in the header.
   CTA assigns by type of service (express, core, local, ...). Names and colors are saved to the
   `route_names` table whenever the CTA schedule loads, because reports only have the database.
   Pace has no names or colors, so it shows route ids in a neutral color.
+- Bars darker than a luminance threshold get a thin outline so they stay visible on the dark track.
 - The image carries alt text (worst and best route). If a report can't be drawn, or there is no
   route data, the old text embed is posted instead.
 - Per-route headway detail is no longer in the daily post or `/ontime`; only the overall headway

@@ -23,6 +23,7 @@ const SECTION_LABEL_HEIGHT: f32 = 28.0;
 const BACKGROUND: &str = "#1e1e1e";
 const TRACK: &str = "#2a2a2a";
 const GRAY: &str = "#a0a0a0";
+const OUTLINE: &str = "#7a7a7a";
 const WHITE: &str = "#ffffff";
 const BLACK: &str = "#000000";
 /// Bus and Pace routes have no brand colors.
@@ -75,6 +76,12 @@ fn gtfs_color(hex: Option<&str>) -> Option<String> {
   let hex = hex?.trim_start_matches('#');
   (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
     .then(|| format!("#{}", hex.to_lowercase()))
+}
+
+/// Dark bars vanish against the dark track, so they get an outline.
+fn is_dark(color: &str) -> bool {
+  let channel = |i: usize| f64::from(u8::from_str_radix(&color[i..i + 2], 16).unwrap_or(0));
+  (0.299 * channel(1) + 0.587 * channel(3) + 0.114 * channel(5)) / 255.0 < 0.18
 }
 
 /// "22 Clark" for routes known only by id (buses), otherwise the usual display name.
@@ -182,9 +189,16 @@ fn rect(x: f32, y: f32, w: f32, h: f32, fill: &str) -> Rectangle {
 fn add_row(doc: Document, y: f32, row: &ImageRow) -> Document {
   let right = WIDTH as f32 - 25.0;
   let bar = BAR_MAX * row.pct.clamp(0.0, 100.0) as f32 / 100.0;
+  let fill = if is_dark(&row.color) {
+    rect(1.0, y + 1.0, (bar - 2.0).max(0.0), ROW_HEIGHT - 2.0, &row.color)
+      .set("stroke", OUTLINE)
+      .set("stroke-width", 2)
+  } else {
+    rect(0.0, y, bar, ROW_HEIGHT, &row.color)
+  };
   doc
     .add(rect(0.0, y, WIDTH as f32, ROW_HEIGHT, TRACK))
-    .add(rect(0.0, y, bar, ROW_HEIGHT, &row.color))
+    .add(fill)
     .add(text(25.0, y + 42.0, 32, &row.label, &row.text_color, true, false))
     .add(text(right, y + 32.0, 32, &format!("{:.0}%", row.pct), WHITE, true, true))
     .add(text(right, y + 54.0, 18, &format!("avg {}", row.avg), GRAY, false, true))
@@ -399,6 +413,15 @@ mod tests {
         (NEUTRAL, WHITE), // malformed colors are ignored
       ]
     );
+  }
+
+  #[test]
+  fn only_very_dark_bars_get_an_outline() {
+    assert!(is_dark("#212121"));
+    assert!(is_dark("#550e0c"));
+    assert!(!is_dark("#62361b"));
+    assert!(!is_dark("#522398"));
+    assert!(!is_dark("#565a5c"));
   }
 
   #[test]
