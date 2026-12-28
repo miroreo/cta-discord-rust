@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Timelike};
 use chrono_tz::{America::Chicago, Tz};
-use serenity::all::{ChannelId, CreateEmbed, CreateEmbedFooter, CreateMessage, Http};
+use serenity::all::{
+  ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, Http,
+};
 use sqlx::{Executor, Postgres};
 use tokio::time::{interval, MissedTickBehavior};
 
-use super::report::full_report;
+use super::report::{full_report, image_report};
 use super::Agency;
 use crate::CTASharedData;
 
@@ -74,45 +76,87 @@ async fn target_channels(
   .await
 }
 
-/// One embed per agency that has data for `date`.
-async fn build_embeds(
+/// What goes out for one agency: the report image, or the plain text embed if it couldn't be drawn.
+#[derive(Clone)]
+enum AgencyPost {
+  Image { file: CreateAttachment, note: Option<String> },
+  Text(CreateEmbed),
+}
+
+/// One post per agency that has data for `date`.
+async fn build_posts(
   shared: &CTASharedData,
   date: NaiveDate,
-) -> Result<Vec<(Agency, CreateEmbed)>, sqlx::Error> {
-  let mut embeds = Vec::new();
+) -> Result<Vec<(Agency, AgencyPost)>, sqlx::Error> {
+  let subtitle = date.format("%A, %B %-d").to_string();
+  let mut posts = Vec::new();
   for agency in Agency::ALL {
+    if let Some(image) = image_report(&shared.db, agency, date, date, &subtitle).await? {
+      let file = CreateAttachment::bytes(image.png, format!("{}.png", agency.as_str()))
+        .description(image.summary);
+      let note = image.headway_note.map(|n| format!("**{}** — {n}", agency.display_name()));
+      posts.push((agency, AgencyPost::Image { file, note }));
+      continue;
+    }
     let Some(text) = full_report(&shared.db, agency, date, date).await? else {
       continue;
     };
-    embeds.push((
+    posts.push((
       agency,
-      CreateEmbed::new()
-        .title(format!("{} on-time performance", agency.display_name()))
-        .description(text)
-        .footer(CreateEmbedFooter::new(format!(
-          "{} · estimated from realtime data vs. the schedule",
-          date.format("%A, %B %-d")
-        ))),
+      AgencyPost::Text(
+        CreateEmbed::new()
+          .title(format!("{} on-time performance", agency.display_name()))
+          .description(text)
+          .footer(CreateEmbedFooter::new(format!(
+            "{subtitle} · estimated from realtime data vs. the schedule"
+          ))),
+      ),
     ));
   }
-  Ok(embeds)
+  Ok(posts)
 }
 
-/// Groups subscriptions by channel and picks the embeds each channel asked for, so a channel
+/// The text that accompanies the report images (headway summaries), if any.
+fn notes_text(list: &[AgencyPost]) -> Option<String> {
+  let notes: Vec<&str> = list
+    .iter()
+    .filter_map(|p| match p {
+      AgencyPost::Image { note: Some(n), .. } => Some(n.as_str()),
+      _ => None,
+    })
+    .collect();
+  (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+fn build_message(list: &[AgencyPost]) -> CreateMessage {
+  let mut message = CreateMessage::new();
+  for post in list {
+    message = match post {
+      AgencyPost::Image { file, .. } => message.add_file(file.clone()),
+      AgencyPost::Text(embed) => message.add_embed(embed.clone()),
+    };
+  }
+  match notes_text(list) {
+    Some(notes) => message.content(notes),
+    None => message,
+  }
+}
+
+/// Groups subscriptions by channel and picks the posts each channel asked for, so a channel
 /// subscribed to several agencies gets a single message.
 fn plan_posts(
   targets: &[(i64, i64, String)],
-  embeds: &[(Agency, CreateEmbed)],
-) -> Vec<(i64, i64, Vec<CreateEmbed>)> {
-  let mut posts: Vec<(i64, i64, Vec<CreateEmbed>)> = Vec::new();
+  reports: &[(Agency, AgencyPost)],
+) -> Vec<(i64, i64, Vec<AgencyPost>)> {
+  let mut posts: Vec<(i64, i64, Vec<AgencyPost>)> = Vec::new();
   for (guild, channel, agency) in targets {
     let Some(agency) = Agency::parse(agency) else { continue };
-    let Some((_, embed)) = embeds.iter().find(|(a, _)| *a == agency) else {
+    let Some((_, post)) = reports.iter().find(|(a, _)| *a == agency) else {
       continue;
     };
     match posts.iter_mut().find(|(g, c, _)| g == guild && c == channel) {
-      Some((_, _, list)) => list.push(embed.clone()),
-      None => posts.push((*guild, *channel, vec![embed.clone()])),
+      Some((_, _, list)) => list.push(post.clone()),
+      None => posts.push((*guild, *channel, vec![post.clone()])),
     }
   }
   posts
@@ -129,16 +173,15 @@ async fn post_if_due(shared: &CTASharedData, http: &Http, hour: u32) -> Result<(
     return Ok(());
   }
 
-  let embeds = build_embeds(shared, date).await?;
-  if embeds.is_empty() {
+  let reports = build_posts(shared, date).await?;
+  if reports.is_empty() {
     println!("OTP: no observations for {date}; nothing to post.");
     return Ok(());
   }
-  let posts = plan_posts(&target_channels(&shared.db).await?, &embeds);
+  let posts = plan_posts(&target_channels(&shared.db).await?, &reports);
   let mut sent = 0;
   for (guild_id, channel_id, list) in &posts {
-    let message = list.iter().cloned().fold(CreateMessage::new(), CreateMessage::add_embed);
-    match ChannelId::from(*channel_id as u64).send_message(http, message).await {
+    match ChannelId::from(*channel_id as u64).send_message(http, build_message(list)).await {
       Ok(_) => sent += 1,
       Err(e) => println!("OTP: couldn't post daily report to guild {guild_id}: {e}"),
     }
@@ -173,8 +216,8 @@ mod tests {
   #[test]
   fn groups_agencies_by_channel_and_skips_agencies_without_data() {
     let embeds = vec![
-      (Agency::CtaRail, CreateEmbed::new().title("rail")),
-      (Agency::Metra, CreateEmbed::new().title("metra")),
+      (Agency::CtaRail, AgencyPost::Text(CreateEmbed::new().title("rail"))),
+      (Agency::Metra, AgencyPost::Text(CreateEmbed::new().title("metra"))),
     ];
     let targets = vec![
       (1, 10, "cta_rail".to_string()),
@@ -186,6 +229,19 @@ mod tests {
     assert_eq!(posts.len(), 2);
     assert_eq!((posts[0].0, posts[0].1, posts[0].2.len()), (1, 10, 2));
     assert_eq!((posts[1].0, posts[1].1, posts[1].2.len()), (2, 20, 1));
+  }
+
+  #[test]
+  fn notes_are_collected_from_image_posts_only() {
+    let image = |note: Option<&str>| AgencyPost::Image {
+      file: CreateAttachment::bytes(vec![1], "a.png"),
+      note: note.map(str::to_string),
+    };
+    assert_eq!(notes_text(&[image(None), AgencyPost::Text(CreateEmbed::new())]), None);
+    assert_eq!(
+      notes_text(&[image(Some("one")), image(None), image(Some("two"))]).as_deref(),
+      Some("one\ntwo")
+    );
   }
 
   #[test]

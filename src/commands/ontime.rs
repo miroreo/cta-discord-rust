@@ -1,8 +1,9 @@
-use crate::metrics::report::{full_report, Period};
+use crate::metrics::report::{full_report, image_report, Period};
 use crate::metrics::Agency;
 use crate::CTAShared;
 use serenity::all::{
-  CommandOptionType, Context, CreateCommandOption, CreateEmbed, CreateInteractionResponseMessage,
+  CommandOptionType, Context, CreateAttachment, CreateCommandOption, CreateEmbed,
+  CreateInteractionResponseMessage,
 };
 use serenity::builder::CreateCommand;
 use serenity::model::application::{ResolvedOption, ResolvedValue};
@@ -30,6 +31,23 @@ pub async fn run<'a>(
     data.get::<CTAShared>().expect("no shared data").db.clone()
   };
   let (from, to) = period.date_range();
+  match image_report(&db, agency, from, to, period.label()).await {
+    Ok(Some(image)) => {
+      let file = CreateAttachment::bytes(image.png, format!("{}.png", agency.as_str()))
+        .description(image.summary);
+      let response = CreateInteractionResponseMessage::new().add_file(file);
+      return match image.headway_note {
+        Some(note) => response.content(note),
+        None => response,
+      };
+    }
+    Ok(None) => {}
+    Err(e) => {
+      println!("/ontime query failed: {e}");
+      return CreateInteractionResponseMessage::new().content("Couldn't load metrics right now.");
+    }
+  }
+  // No observations, or the image couldn't be drawn: fall back to text.
   match full_report(&db, agency, from, to).await {
     Ok(text) => CreateInteractionResponseMessage::new().embed(
       CreateEmbed::new()

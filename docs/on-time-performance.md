@@ -108,18 +108,36 @@ stop of every trip took about 1.5 GB).
 
 ## Reports
 
-- **`/ontime agency [period]`**: an embed with the overall on-time percentage, a line per route
-  (worst 15 well-sampled routes when there are more, with a note), and a headway section where the
+- **`/ontime agency [period]`**: an image (see below) with a one-line headway summary where the
   agency has frequent service. `period` is `today` (default), `yesterday`, `7d` or `30d`.
 - **Daily post**: after `OTP_POST_HOUR` (default 6, Chicago time) the bot posts the previous service
   day for each agency that has data. It claims the day in `kv_store` (`otp_last_posted`) before
-  posting, so a restart cannot post twice.
+  posting, so a restart cannot post twice. Same image as `/ontime`.
 - **`/subscribe`**: a private setup panel (needs Manage Server) with a channel picker, a menu for
   "Service alerts" and "Daily on-time report", and an Unsubscribe button. Every change saves
   immediately. When a channel is picked, the bot posts a short note there first, so a channel it
   cannot post in is refused.
 
-Embed descriptions are capped at 4,000 characters (Discord's limit is 4,096).
+### Report image (`src/metrics/image.rs`)
+
+Styled like the arrival display: flat route colors, white Helvetica (rendered with `resvg` from
+`assets/ttf`), a bar whose length is the on-time percentage, the percentage and average delay on
+the right, and the overall figure in the header.
+
+- **CTA Rail and Metra**: every line, worst first, in the line's color (`route_colors`). Black text
+  on the light colors (Yellow, Metra MD-W, UP-NW, UP-W).
+- **CTA Bus and Pace**: the 5 worst and 5 best routes among those with at least
+  `MIN_OBSERVATIONS_TO_RANK` observations (fewer routes than that: one list). Bus routes are
+  labeled "22 Clark" and colored with the `route_color`/`route_text_color` from CTA's GTFS, which
+  CTA assigns by type of service (express, core, local, ...). Names and colors are saved to the
+  `route_names` table whenever the CTA schedule loads, because reports only have the database.
+  Pace has no names or colors, so it shows route ids in a neutral color.
+- Bars darker than a luminance threshold get a thin outline so they stay visible on the dark track.
+- The image carries alt text (worst and best route). If a report can't be drawn, or there is no
+  route data, the old text embed is posted instead.
+- Per-route headway detail is no longer in the daily post or `/ontime`; only the overall headway
+  line is. `full_report` (text, capped at 4,000 characters, Discord's limit is 4,096) remains as the
+  fallback.
 
 ## Database
 
@@ -127,6 +145,7 @@ Embed descriptions are capped at 4,000 characters (Discord's limit is 4,096).
 |---|---|
 | `observations` | One row per (agency, trip, stop, service date): scheduled time, actual time, delay in seconds, route |
 | `otp_guilds` | Per-server report channel / opt-out. **Replaced by `otp_report_channels` on the per-agency-channels branch** |
+| `route_names` | GTFS route name and colors per (agency, route), refreshed when the CTA schedule loads; used to label and color bus routes in report images |
 | `otp_pins`, `otp_seen` | Left from the pinning approach; nothing uses them now |
 | `guilds`, `kv_store`, `current_alerts`, `alert_history` | Existing bot tables |
 

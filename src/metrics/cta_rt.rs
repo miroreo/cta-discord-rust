@@ -188,6 +188,13 @@ async fn load_schedules(force_download: bool) -> Result<Schedules, String> {
   Ok(Schedules { rail, bus })
 }
 
+/// Keeps bus route names and colors (for "22 Clark" labels in reports) in step with the loaded schedule.
+async fn save_route_names(db: &Pool<Postgres>, schedules: &Schedules) {
+  if let Err(e) = super::report::store_route_info(db, Agency::CtaBus, schedules.bus.route_info()).await {
+    println!("OTP: couldn't save bus route info: {e}");
+  }
+}
+
 pub async fn run(db: Pool<Postgres>) {
   let Ok(key) = std::env::var("CTA_GTFS_KEY") else {
     println!("OTP: CTA_GTFS_KEY not set, CTA bus and rail metrics disabled.");
@@ -211,6 +218,7 @@ pub async fn run(db: Pool<Postgres>) {
       return;
     }
   };
+  save_route_names(&db, &schedules).await;
   let mut loaded_at = std::time::Instant::now();
   let mut last_attempt = loaded_at;
   println!(
@@ -233,6 +241,7 @@ pub async fn run(db: Pool<Postgres>) {
       match load_schedules(true).await {
         Ok(s) => {
           schedules = s;
+          save_route_names(&db, &schedules).await;
           loaded_at = std::time::Instant::now();
           println!(
             "OTP: reloaded CTA schedule (valid through {:?}).",

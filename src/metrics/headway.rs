@@ -103,6 +103,21 @@ fn format_extra(secs: f64) -> String {
   format!("{sign}{}:{:02}", abs / 60, abs % 60)
 }
 
+/// One line with the overall headway figures, or `None` when there are no frequent-service gaps.
+pub fn overall_line(rows: &[HeadwaySummary]) -> Option<String> {
+  if rows.is_empty() {
+    return None;
+  }
+  let gaps: i64 = rows.iter().map(|r| r.gaps).sum();
+  let on_target: i64 = rows.iter().map(|r| r.on_target).sum();
+  let bunched: i64 = rows.iter().map(|r| r.bunched).sum();
+  Some(format!(
+    "Headways: {:.1}% on target (within +3 min), {:.1}% bunched ({gaps} gaps)",
+    pct(on_target, gaps),
+    pct(bunched, gaps)
+  ))
+}
+
 /// A section for a report, or `None` when the agency has no frequent-service gaps to show.
 pub fn format_headways(agency: Agency, rows: &[HeadwaySummary]) -> Option<String> {
   if rows.is_empty() {
@@ -146,6 +161,16 @@ mod tests {
       bunched,
       avg_extra_secs: Some(extra),
     }
+  }
+
+  #[test]
+  fn overall_line_summarizes_all_routes() {
+    let rows = [row("Red", 100, 80, 10, 45.0), row("Blue", 100, 60, 20, -30.0)];
+    assert_eq!(
+      overall_line(&rows).unwrap(),
+      "Headways: 70.0% on target (within +3 min), 15.0% bunched (200 gaps)"
+    );
+    assert!(overall_line(&[]).is_none());
   }
 
   #[test]

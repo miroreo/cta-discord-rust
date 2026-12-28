@@ -60,6 +60,20 @@ struct CalendarDateRow {
 struct RouteRow {
   route_id: String,
   route_type: u8,
+  #[serde(default)]
+  route_long_name: String,
+  #[serde(default)]
+  route_color: String,
+  #[serde(default)]
+  route_text_color: String,
+}
+
+/// Display details for a route from the GTFS feed. Colors are 6-digit hex without the `#`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RouteInfo {
+  pub name: String,
+  pub color: Option<String>,
+  pub text_color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +129,8 @@ pub struct Anchor {
 
 #[derive(Default)]
 pub struct RailSchedule {
+  /// route_id -> GTFS name and colors, for the loaded routes.
+  route_info: HashMap<String, RouteInfo>,
   calendar: HashMap<String, ServiceCalendar>,
   /// (service_id, date) -> service added (true) or removed (false)
   exceptions: HashMap<(String, NaiveDate), bool>,
@@ -151,6 +167,10 @@ fn csv_reader<R: Read>(r: R) -> csv::Reader<R> {
 }
 
 impl RailSchedule {
+  pub fn route_info(&self) -> &HashMap<String, RouteInfo> {
+    &self.route_info
+  }
+
   /// CTA rail ("L") schedule: GTFS route type 1.
   pub fn from_zip<R: Read + Seek>(reader: R) -> Result<Self, ScheduleError> {
     Self::from_zip_for_route_type(reader, GTFS_ROUTE_TYPE_SUBWAY)
@@ -178,6 +198,15 @@ impl RailSchedule {
     for row in csv_reader(zip.by_name("routes.txt")?).deserialize::<RouteRow>() {
       let row = row?;
       if row.route_type == route_type && only_routes.is_none_or(|r| r.contains(&row.route_id)) {
+        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        schedule.route_info.insert(
+          row.route_id.clone(),
+          RouteInfo {
+            name: row.route_long_name,
+            color: non_empty(row.route_color),
+            text_color: non_empty(row.route_text_color),
+          },
+        );
         rail_routes.insert(row.route_id);
       }
     }

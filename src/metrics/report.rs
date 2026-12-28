@@ -4,6 +4,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use chrono_tz::America::Chicago;
 use sqlx::{Executor, Postgres};
 
+use super::schedule::RouteInfo;
 use super::{Agency, EARLY_THRESHOLD_SECS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,11 +104,22 @@ pub fn route_display_name(agency: Agency, route_id: &str) -> String {
     (Agency::CtaRail, "P") => "Purple Line".into(),
     (Agency::CtaRail, "Pink") => "Pink Line".into(),
     (Agency::CtaRail, "Y") => "Yellow Line".into(),
+    (Agency::Metra, "BNSF") => "BNSF Railway".into(),
+    (Agency::Metra, "HC") => "Heritage Corridor".into(),
+    (Agency::Metra, "ME") => "Metra Electric".into(),
+    (Agency::Metra, "MD-N") => "Milwaukee District N".into(),
+    (Agency::Metra, "MD-W") => "Milwaukee District W".into(),
+    (Agency::Metra, "NCS") => "North Central Service".into(),
+    (Agency::Metra, "RI") => "Rock Island".into(),
+    (Agency::Metra, "SWS") => "SouthWest Service".into(),
+    (Agency::Metra, "UP-N") => "UP North".into(),
+    (Agency::Metra, "UP-NW") => "UP Northwest".into(),
+    (Agency::Metra, "UP-W") => "UP West".into(),
     _ => route_id.to_string(),
   }
 }
 
-fn format_delay(secs: f64) -> String {
+pub(super) fn format_delay(secs: f64) -> String {
   let sign = if secs < 0.0 { "-" } else { "+" };
   let abs = secs.abs().round() as i64;
   format!("{sign}{}:{:02}", abs / 60, abs % 60)
@@ -116,7 +128,7 @@ fn format_delay(secs: f64) -> String {
 /// Embeds are capped at 4,096 characters, so a long route list shows only its worst routes.
 const MAX_ROUTES_SHOWN: usize = 15;
 /// A route needs this many data points to be ranked among the worst (one bad arrival isn't a trend).
-const MIN_OBSERVATIONS_TO_RANK: i64 = 10;
+pub(super) const MIN_OBSERVATIONS_TO_RANK: i64 = 10;
 
 /// All rows when there are few; otherwise the worst-scoring well-sampled ones. Also returns how
 /// many rows were left out.
@@ -188,6 +200,90 @@ pub async fn full_report(
     Err(e) => println!("OTP: headway query failed: {e}"),
   }
   Ok(Some(text.chars().take(MAX_DESCRIPTION_CHARS).collect()))
+}
+
+/// Saves GTFS route names and colors so reports (which only have the database) can label and
+/// color routes.
+pub async fn store_route_info(
+  db: impl Executor<'_, Database = Postgres>,
+  agency: Agency,
+  info: &std::collections::HashMap<String, RouteInfo>,
+) -> Result<(), sqlx::Error> {
+  if info.is_empty() {
+    return Ok(());
+  }
+  let ids: Vec<&str> = info.keys().map(String::as_str).collect();
+  let names: Vec<&str> = info.values().map(|i| i.name.as_str()).collect();
+  let colors: Vec<Option<&str>> = info.values().map(|i| i.color.as_deref()).collect();
+  let text_colors: Vec<Option<&str>> = info.values().map(|i| i.text_color.as_deref()).collect();
+  sqlx::query(
+    "INSERT INTO route_names(agency, route_id, name, color, text_color)
+     SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
+     ON CONFLICT (agency, route_id)
+     DO UPDATE SET name = EXCLUDED.name, color = EXCLUDED.color, text_color = EXCLUDED.text_color;",
+  )
+  .bind(agency.as_str())
+  .bind(ids)
+  .bind(names)
+  .bind(colors)
+  .bind(text_colors)
+  .execute(db)
+  .await?;
+  Ok(())
+}
+
+async fn route_info(
+  db: impl Executor<'_, Database = Postgres>,
+  agency: Agency,
+) -> Result<std::collections::HashMap<String, RouteInfo>, sqlx::Error> {
+  Ok(
+    sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+      "SELECT route_id, name, color, text_color FROM route_names WHERE agency = $1;",
+    )
+    .bind(agency.as_str())
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(id, name, color, text_color)| (id, RouteInfo { name, color, text_color }))
+    .collect(),
+  )
+}
+
+/// A report as an image, plus a short text note (the headway summary) to post alongside it.
+pub struct ImageReportContent {
+  pub png: Vec<u8>,
+  /// Alt text for the image.
+  pub summary: String,
+  pub headway_note: Option<String>,
+}
+
+/// The report for one agency as a PNG. `None` when there are no observations or the image can't
+/// be rendered, in which case callers fall back to `full_report`.
+pub async fn image_report(
+  db: &sqlx::Pool<Postgres>,
+  agency: Agency,
+  from: NaiveDate,
+  to: NaiveDate,
+  subtitle: &str,
+) -> Result<Option<ImageReportContent>, sqlx::Error> {
+  let rows = summarize(db, agency, from, to).await?;
+  // Names and colors are a nicety: without them routes are labeled by id in a neutral color.
+  let names = route_info(db, agency).await.unwrap_or_else(|e| {
+    println!("OTP: route info query failed: {e}");
+    Default::default()
+  });
+  let Some(image) = super::image::render_report(agency, subtitle, &rows, &names) else {
+    return Ok(None);
+  };
+  // Headways are an extra: a failed query shouldn't hide the image.
+  let headway_note = match super::headway::summarize(db, agency, from, to).await {
+    Ok(gaps) => super::headway::overall_line(&gaps),
+    Err(e) => {
+      println!("OTP: headway query failed: {e}");
+      None
+    }
+  };
+  Ok(Some(ImageReportContent { png: image.png, summary: image.summary, headway_note }))
 }
 
 #[cfg(test)]
