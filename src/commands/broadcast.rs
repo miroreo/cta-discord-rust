@@ -62,10 +62,10 @@ async fn broadcast(ctx: &Context, message: &str) -> (i32, i32) {
   let data = ctx.data.read().await;
   let data = data.get::<CTAShared>().expect("no shared data");
 
-  match db::get_subscribed_guilds(&data.db).await {
+  match db::get_all_alert_channels(&data.db).await {
     Ok(guilds) => {
-      for guild in guilds {
-        match ChannelId::new(guild.alert_channel.unwrap_or_default() as u64)
+      for (guild_id, channel) in guilds {
+        match ChannelId::new(channel as u64)
           .say(&ctx.http, message)
           .await
         {
@@ -74,7 +74,7 @@ async fn broadcast(ctx: &Context, message: &str) -> (i32, i32) {
           }
           Err(why) => {
             fail += 1;
-            println!("Failed to broadcast to guild {}: {why}", guild.guild_id);
+            println!("Failed to broadcast to guild {}: {why}", guild_id);
           }
         }
       }
@@ -88,7 +88,7 @@ async fn broadcast(ctx: &Context, message: &str) -> (i32, i32) {
 
 pub fn register() -> CreateCommand {
   CreateCommand::new("broadcast")
-    .description("(Admin Command) Broadcast a message to all servers that subscribe to alerts.")
+    .description("(Admin Command) Broadcast a message to all servers that subscribe to alerts (CTA or Metra).")
     .add_option(
       CreateCommandOption::new(
         serenity::all::CommandOptionType::String,

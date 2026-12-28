@@ -86,13 +86,13 @@ struct TimeField {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum TimeValue {
+pub enum TimeValue {
   Text(String),
   Epoch(i64),
 }
 
 impl TimeValue {
-  fn to_utc(&self) -> Option<DateTime<Utc>> {
+  pub fn to_utc(&self) -> Option<DateTime<Utc>> {
     match self {
       TimeValue::Text(t) => DateTime::parse_from_rfc3339(t).ok().map(|d| d.to_utc()),
       TimeValue::Epoch(e) => DateTime::from_timestamp(*e, 0),

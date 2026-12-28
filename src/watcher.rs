@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveTime;
-use serenity::all::{ChannelId, Context, CreateEmbed, CreateEmbedAuthor, CreateMessage, Timestamp};
+use serenity::all::{ChannelId, Context, CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, CreateMessage, Timestamp};
 use sqlx::{Executor, Postgres};
 use thiserror::Error;
 use tokio::time::{interval, MissedTickBehavior};
@@ -13,6 +13,7 @@ use crate::{
     alerts::{Alert, AlertsOptions},
   },
   db::{self, DBAlert},
+  metra::{self, alerts::MetraAlert},
   CTAShared, CTASharedData,
 };
 
@@ -173,8 +174,8 @@ async fn trigger(ctx: &Context, alert: Alert) -> Result<(), PublishError> {
   };
 
   // send alerts via discord
-  for guild in &db::get_subscribed_guilds(&data.db).await? {
-    if let Some(chan_id) = guild.alert_channel {
+  for &(_guild, chan_id) in &db::get_alert_channels(&data.db, db::ALERT_AGENCY_CTA).await? {
+    {
       if ChannelId::from(chan_id as u64)
         .send_message(&ctx.http, 
           CreateMessage::new().add_embed(CreateEmbed::new()
@@ -190,21 +191,92 @@ async fn trigger(ctx: &Context, alert: Alert) -> Result<(), PublishError> {
 
   Ok(())
 }
-async fn send_alert(ctx: Context, db: impl Executor<'_, Database = Postgres>, msg: String) {
-  let guilds = match db::get_subscribed_guilds(db).await {
-    Ok(val) => {
-      for guild in &val {
-        match guild.alert_channel {
-          Some(chan) => {
-            let msg = ChannelId::from(chan as u64)
-              .send_message(ctx.http.clone(), CreateMessage::new().content("Test"))
-              .await;
-          }
-          None => {}
-        };
-        // ctx.http.send_message(guild.alert_channel.unwrap().into(), vec![], "Test").await;
-      }
-    }
-    Err(err) => {}
+
+// ---- Metra ----
+
+/// Polls Metra's alerts feed and posts new alerts to the guilds subscribed to Metra alerts.
+/// Disabled (with a log line) if `METRA_GTFS_TOKEN` is not set.
+pub async fn watch_metra(ctx: Context) {
+  static INTERVAL_SECS: u64 = 60;
+  let Ok(token) = std::env::var("METRA_GTFS_TOKEN") else {
+    println!("Metra alerts: METRA_GTFS_TOKEN not set, Metra alerts disabled.");
+    return;
   };
+  let client = match metra::alerts::client() {
+    Ok(c) => c,
+    Err(e) => {
+      println!("Metra alerts: couldn't build HTTP client: {e}");
+      return;
+    }
+  };
+  println!("Metra alert watcher task spawned. Polling every {INTERVAL_SECS} seconds.");
+  let mut ticker = interval(Duration::from_secs(INTERVAL_SECS));
+  ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+  loop {
+    ticker.tick().await;
+    check_metra(&ctx, &client, &token).await;
+  }
+}
+
+async fn check_metra(ctx: &Context, client: &reqwest::Client, token: &str) {
+  let data = shared(ctx).await;
+  let api_alerts = match metra::alerts::get_alerts(client, token).await {
+    Ok(a) => a,
+    Err(e) => {
+      println!("Metra alerts: fetch failed: {e}");
+      return;
+    }
+  };
+  if api_alerts.is_empty() {
+    return;
+  }
+  let ids: Vec<String> = api_alerts.iter().map(|a| a.id.clone()).collect();
+  let known = match db::known_metra_alert_ids(&data.db, &ids).await {
+    Ok(k) => k,
+    Err(e) => {
+      println!("Metra alerts: error reading database: {e}");
+      return;
+    }
+  };
+  for a in api_alerts.iter().filter(|a| !known.contains(&a.id)) {
+    if let Err(e) = trigger_metra(ctx, a).await {
+      println!("Error publishing Metra alert {}: {e}", a.id);
+    }
+  }
+}
+
+pub fn metra_embed(alert: &MetraAlert) -> CreateEmbed {
+  let mut embed = CreateEmbed::new()
+    .author(CreateEmbedAuthor::new("Metra Alerts"))
+    .title(&alert.headline)
+    .description(&alert.description);
+  if let Some(url) = &alert.url {
+    embed = embed.url(url);
+  }
+  if !alert.routes.is_empty() {
+    embed = embed.footer(CreateEmbedFooter::new(alert.routes.join(", ")));
+  }
+  if let Some(ts) = alert.start.and_then(|s| Timestamp::from_unix_timestamp(s.timestamp()).ok()) {
+    embed = embed.timestamp(ts);
+  }
+  embed
+}
+
+async fn trigger_metra(ctx: &Context, alert: &MetraAlert) -> Result<(), PublishError> {
+  let data = shared(ctx).await;
+  if !db::claim_metra_alert(&data.db, alert).await? {
+    return Ok(());
+  }
+  let mut publish_count = 0;
+  for &(_guild, chan_id) in &db::get_alert_channels(&data.db, db::ALERT_AGENCY_METRA).await? {
+    if ChannelId::from(chan_id as u64)
+      .send_message(&ctx.http, CreateMessage::new().add_embed(metra_embed(alert)))
+      .await
+      .is_ok()
+    {
+      publish_count += 1;
+    }
+  }
+  db::set_metra_alert_published_count(&data.db, &alert.id, publish_count).await?;
+  Ok(())
 }

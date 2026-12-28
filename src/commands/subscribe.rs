@@ -1,5 +1,5 @@
 //! `/subscribe`: a private setup panel where a server chooses, for each feed, which channel it is
-//! posted in: CTA service alerts and the daily on-time report of each agency. The panel edits one
+//! posted in: CTA service alerts, Metra service alerts and the daily on-time report of each agency. The panel edits one
 //! feed at a time (picked in the first menu and carried in the other components' custom ids), every
 //! change is saved straight away, and the panel is always redrawn from the database.
 
@@ -14,6 +14,7 @@ use serenity::all::{
 use serenity::builder::CreateCommand;
 use sqlx::{Pool, Postgres};
 
+use crate::db;
 use crate::metrics::Agency;
 use crate::CTAShared;
 
@@ -24,27 +25,43 @@ const OFF_BUTTON: &str = "subscribe:off:";
 /// One thing a server can subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
-  Alerts,
+  CtaAlerts,
+  MetraAlerts,
   Report(Agency),
 }
 
 impl Target {
   fn all() -> Vec<Target> {
-    std::iter::once(Target::Alerts)
+    [Target::CtaAlerts, Target::MetraAlerts]
+      .into_iter()
       .chain(Agency::ALL.into_iter().map(Target::Report))
       .collect()
   }
 
   fn key(self) -> &'static str {
     match self {
-      Target::Alerts => "alerts",
+      // "alerts" is the CTA feed's key from before alerts were split by agency; keeping it means
+      // a panel left open across the update still edits the right feed.
+      Target::CtaAlerts => "alerts",
+      Target::MetraAlerts => "metra_alerts",
       Target::Report(a) => a.as_str(),
+    }
+  }
+
+  /// The `alert_channels.agency` value, for the alert feeds.
+  fn alert_agency(self) -> Option<&'static str> {
+    match self {
+      Target::CtaAlerts => Some(db::ALERT_AGENCY_CTA),
+      Target::MetraAlerts => Some(db::ALERT_AGENCY_METRA),
+      Target::Report(_) => None,
     }
   }
 
   fn parse(key: &str) -> Option<Self> {
     if key == "alerts" {
-      Some(Target::Alerts)
+      Some(Target::CtaAlerts)
+    } else if key == "metra_alerts" {
+      Some(Target::MetraAlerts)
     } else {
       Agency::parse(key).map(Target::Report)
     }
@@ -52,14 +69,16 @@ impl Target {
 
   fn label(self) -> String {
     match self {
-      Target::Alerts => "Service alerts".to_string(),
+      Target::CtaAlerts => "CTA service alerts".to_string(),
+      Target::MetraAlerts => "Metra service alerts".to_string(),
       Target::Report(a) => format!("{} daily report", a.display_name()),
     }
   }
 
   fn blurb(self) -> &'static str {
     match self {
-      Target::Alerts => "CTA alerts as they are published",
+      Target::CtaAlerts => "CTA alerts as they are published",
+      Target::MetraAlerts => "Metra alerts as they are published",
       Target::Report(_) => "Yesterday's on-time performance, posted each morning",
     }
   }
@@ -68,14 +87,16 @@ impl Target {
 /// Where each feed is currently posted; a feed that is off has no channel.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct State {
-  alerts: Option<i64>,
+  cta_alerts: Option<i64>,
+  metra_alerts: Option<i64>,
   reports: HashMap<Agency, i64>,
 }
 
 impl State {
   fn channel(&self, target: Target) -> Option<i64> {
     match target {
-      Target::Alerts => self.alerts,
+      Target::CtaAlerts => self.cta_alerts,
+      Target::MetraAlerts => self.metra_alerts,
       Target::Report(a) => self.reports.get(&a).copied(),
     }
   }
@@ -83,13 +104,8 @@ impl State {
 
 async fn load_state(db: &Pool<Postgres>, guild: GuildId) -> Result<State, sqlx::Error> {
   let guild = guild.get() as i64;
-  let alerts = sqlx::query_scalar::<_, Option<i64>>(
-    "SELECT alert_channel FROM guilds WHERE guild_id = $1 AND COALESCE(has_alerts, false);",
-  )
-  .bind(guild)
-  .fetch_optional(db)
-  .await?
-  .flatten();
+  let alert_rows = db::get_alert_channels_for_guild(db, guild).await?;
+  let alert = |agency: &str| alert_rows.iter().find(|(a, _)| a == agency).map(|&(_, c)| c);
   let rows = sqlx::query_as::<_, (String, i64)>(
     "SELECT agency, channel_id FROM otp_report_channels WHERE guild_id = $1;",
   )
@@ -100,7 +116,11 @@ async fn load_state(db: &Pool<Postgres>, guild: GuildId) -> Result<State, sqlx::
     .into_iter()
     .filter_map(|(agency, channel)| Agency::parse(&agency).map(|a| (a, channel)))
     .collect();
-  Ok(State { alerts, reports })
+  Ok(State {
+    cta_alerts: alert(db::ALERT_AGENCY_CTA),
+    metra_alerts: alert(db::ALERT_AGENCY_METRA),
+    reports,
+  })
 }
 
 /// Posts `target` to `channel`, registering the server if it's new.
@@ -113,32 +133,29 @@ async fn save_channel(
 ) -> Result<(), sqlx::Error> {
   let mut tx = db.begin().await?;
   let (guild, channel) = (guild.get() as i64, channel.get() as i64);
-  match target {
-    Target::Alerts => {
+  // The guild row is required by the foreign keys of both channel tables.
+  sqlx::query(
+    "INSERT INTO guilds(guild_id, guild_name, has_alerts) VALUES ($1, $2, false)
+     ON CONFLICT (guild_id) DO UPDATE SET
+       guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
+  )
+  .bind(guild)
+  .bind(name)
+  .execute(&mut *tx)
+  .await?;
+  match (target.alert_agency(), target) {
+    (Some(agency), _) => {
       sqlx::query(
-        "INSERT INTO guilds(guild_id, guild_name, has_alerts, alert_channel) VALUES ($1, $2, true, $3)
-         ON CONFLICT (guild_id) DO UPDATE SET
-           has_alerts = true,
-           alert_channel = EXCLUDED.alert_channel,
-           guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
+        "INSERT INTO alert_channels(guild_id, agency, channel_id) VALUES ($1, $2, $3)
+         ON CONFLICT (guild_id, agency) DO UPDATE SET channel_id = EXCLUDED.channel_id;",
       )
       .bind(guild)
-      .bind(name)
+      .bind(agency)
       .bind(channel)
       .execute(&mut *tx)
       .await?;
     }
-    Target::Report(agency) => {
-      // A server that only wants reports isn't subscribed to alerts (has_alerts stays off).
-      sqlx::query(
-        "INSERT INTO guilds(guild_id, guild_name, has_alerts) VALUES ($1, $2, false)
-         ON CONFLICT (guild_id) DO UPDATE SET
-           guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
-      )
-      .bind(guild)
-      .bind(name)
-      .execute(&mut *tx)
-      .await?;
+    (None, Target::Report(agency)) => {
       sqlx::query(
         "INSERT INTO otp_report_channels(guild_id, agency, channel_id) VALUES ($1, $2, $3)
          ON CONFLICT (guild_id, agency) DO UPDATE SET channel_id = EXCLUDED.channel_id;",
@@ -149,26 +166,29 @@ async fn save_channel(
       .execute(&mut *tx)
       .await?;
     }
+    (None, _) => unreachable!("every target is an alert feed or a report"),
   }
   tx.commit().await
 }
 
 async fn turn_off(db: &Pool<Postgres>, guild: GuildId, target: Target) -> Result<(), sqlx::Error> {
   let guild = guild.get() as i64;
-  match target {
-    Target::Alerts => {
-      sqlx::query("UPDATE guilds SET has_alerts = false WHERE guild_id = $1;")
+  match (target.alert_agency(), target) {
+    (Some(agency), _) => {
+      sqlx::query("DELETE FROM alert_channels WHERE guild_id = $1 AND agency = $2;")
         .bind(guild)
+        .bind(agency)
         .execute(db)
         .await?;
     }
-    Target::Report(agency) => {
+    (None, Target::Report(agency)) => {
       sqlx::query("DELETE FROM otp_report_channels WHERE guild_id = $1 AND agency = $2;")
         .bind(guild)
         .bind(agency.as_str())
         .execute(db)
         .await?;
     }
+    (None, _) => unreachable!("every target is an alert feed or a report"),
   }
   Ok(())
 }
@@ -276,7 +296,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> CreateInteracti
       .ephemeral(true);
   }
   match load_state(&db_of(ctx).await, guild).await {
-    Ok(state) => panel(&state, Target::Alerts, None).ephemeral(true),
+    Ok(state) => panel(&state, Target::CtaAlerts, None).ephemeral(true),
     Err(e) => {
       println!("/subscribe couldn't load state: {e}");
       CreateInteractionResponseMessage::new()
@@ -297,7 +317,7 @@ pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInterac
     .strip_prefix(CHANNEL_MENU)
     .or_else(|| id.strip_prefix(OFF_BUTTON))
     .and_then(Target::parse)
-    .unwrap_or(Target::Alerts);
+    .unwrap_or(Target::CtaAlerts);
   let Some(guild) = c.guild_id else {
     return reply(&State::default(), selected, Some("Run this in a server."));
   };
@@ -382,7 +402,7 @@ async fn set_channel(
 
 pub fn register() -> CreateCommand {
   CreateCommand::new("subscribe")
-    .description("Choose where this server gets CTA service alerts and each agency's daily on-time report.")
+    .description("Choose where this server gets CTA and Metra service alerts and each agency's daily on-time report.")
     .contexts(vec![InteractionContext::Guild])
 }
 
@@ -392,18 +412,20 @@ mod tests {
 
   #[test]
   fn describes_a_fresh_server_with_everything_off() {
-    let text = describe(&State::default(), Target::Alerts, None);
-    assert!(text.contains("Service alerts: off"));
+    let text = describe(&State::default(), Target::CtaAlerts, None);
+    assert!(text.contains("CTA service alerts: off"));
+    assert!(text.contains("Metra service alerts: off"));
     assert!(text.contains("Metra daily report: off"));
-    assert!(text.contains("Editing **Service alerts**"));
+    assert!(text.contains("Editing **CTA service alerts**"));
   }
 
   #[test]
   fn describes_separate_channels_per_feed() {
-    let mut state = State { alerts: Some(42), ..State::default() };
+    let mut state = State { cta_alerts: Some(42), metra_alerts: Some(9), ..State::default() };
     state.reports.insert(Agency::Metra, 7);
     let text = describe(&state, Target::Report(Agency::Metra), Some("Saved."));
-    assert!(text.contains("Service alerts: <#42>"));
+    assert!(text.contains("CTA service alerts: <#42>"));
+    assert!(text.contains("Metra service alerts: <#9>"));
     assert!(text.contains("Metra daily report: <#7>"));
     assert!(text.contains("CTA Rail daily report: off"));
     assert!(text.ends_with("Saved."));

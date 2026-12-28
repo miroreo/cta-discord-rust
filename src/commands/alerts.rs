@@ -1,7 +1,8 @@
 use chrono::NaiveTime;
 use gtfs_structures::RouteType;
 use serenity::all::{
-  Context, CreateEmbed, CreateInteractionResponseMessage,
+  CommandOptionType, Context, CreateCommandOption, CreateEmbed, CreateInteractionResponseMessage,
+  ResolvedValue,
 };
 use serenity::builder::CreateCommand;
 use serenity::model::application::ResolvedOption;
@@ -13,8 +14,16 @@ pub async fn run<'a>(
   ctx: &Context,
   options: &'a [ResolvedOption<'a>],
 ) -> CreateInteractionResponseMessage {
-  let data = ctx.data.read().await;
-  let data = data.get::<CTAShared>().expect("no shared data");
+  let agency = options
+    .iter()
+    .find_map(|o| match (o.name, &o.value) {
+      ("agency", ResolvedValue::String(v)) => Some(*v),
+      _ => None,
+    })
+    .unwrap_or("cta");
+  if agency == "metra" {
+    return metra_alerts().await;
+  }
 
   let alerts = get_alerts(ctx).await;
   match alerts {
@@ -90,7 +99,12 @@ pub async fn run<'a>(
 
 pub fn register() -> CreateCommand {
   CreateCommand::new("alerts")
-    .description("Gets current CTA Rail Service Alerts")
+    .description("Gets current CTA Rail or Metra service alerts")
+    .add_option(
+      CreateCommandOption::new(CommandOptionType::String, "agency", "Which agency's alerts (default CTA)")
+        .add_string_choice("CTA", "cta")
+        .add_string_choice("Metra", "metra"),
+    )
     .add_integration_type(serenity::all::InstallationContext::User)
     .add_integration_type(serenity::all::InstallationContext::Guild)
     .contexts(vec![serenity::all::InteractionContext::Guild, serenity::all::InteractionContext::BotDm, serenity::all::InteractionContext::PrivateChannel])
@@ -128,4 +142,40 @@ async fn get_alerts(ctx: &Context) -> Result<Vec<cta::alerts::Alert>, AlertsErro
     recent_days: None,
   })
   .await
+}
+
+/// Metra's current alerts, one embed line each (Discord caps an embed description at 4096 chars).
+async fn metra_alerts() -> CreateInteractionResponseMessage {
+  let Ok(token) = std::env::var("METRA_GTFS_TOKEN") else {
+    return CreateInteractionResponseMessage::new()
+      .content("Metra alerts aren't configured on this bot.")
+      .ephemeral(true);
+  };
+  let fetched = match crate::metra::alerts::client() {
+    Ok(client) => crate::metra::alerts::get_alerts(&client, &token).await,
+    Err(e) => Err(e.to_string()),
+  };
+  match fetched {
+    Ok(list) if list.is_empty() => CreateInteractionResponseMessage::new().content("No Current Alerts"),
+    Ok(list) => {
+      let mut text = String::new();
+      for a in &list {
+        let routes = if a.routes.is_empty() { String::new() } else { format!(" ({})", a.routes.join(", ")) };
+        let entry = format!("**{}**{routes}\n{}\n\n", a.headline, a.description);
+        if text.len() + entry.len() > 4000 {
+          text.push_str("…and more at metra.com");
+          break;
+        }
+        text.push_str(&entry);
+      }
+      CreateInteractionResponseMessage::new()
+        .add_embed(CreateEmbed::new().title("Active Metra Alerts").description(text.trim_end()))
+    }
+    Err(e) => {
+      println!("Metra alerts command failed: {e}");
+      CreateInteractionResponseMessage::new()
+        .content("Couldn't get Metra alerts right now.")
+        .ephemeral(true)
+    }
+  }
 }

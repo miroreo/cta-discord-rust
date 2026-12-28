@@ -4,6 +4,7 @@ use sqlx::types::Json;
 use sqlx::{Executor, Postgres};
 
 use crate::cta::alerts::{Alert, Service};
+use crate::metra::alerts::MetraAlert;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DBAlert {
@@ -46,10 +47,80 @@ pub async fn get_guilds(
     .await
 }
 
-pub async fn get_subscribed_guilds(
+/// Alert agencies a guild can subscribe to, as stored in `alert_channels.agency`.
+pub const ALERT_AGENCY_CTA: &str = "cta";
+pub const ALERT_AGENCY_METRA: &str = "metra";
+
+/// `(guild_id, channel_id)` for every guild subscribed to `agency`'s service alerts.
+pub async fn get_alert_channels(
   db: impl Executor<'_, Database = Postgres>,
-) -> Result<Vec<DBGuild>, sqlx::Error> {
-  sqlx::query_as!(DBGuild, "SELECT * FROM guilds WHERE has_alerts = true;")
+  agency: &str,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+  sqlx::query_as::<_, (i64, i64)>("SELECT guild_id, channel_id FROM alert_channels WHERE agency = $1;")
+    .bind(agency)
+    .fetch_all(db)
+    .await
+}
+
+/// `(agency, channel_id)` for each alert feed `guild` has turned on.
+pub async fn get_alert_channels_for_guild(
+  db: impl Executor<'_, Database = Postgres>,
+  guild: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+  sqlx::query_as::<_, (String, i64)>("SELECT agency, channel_id FROM alert_channels WHERE guild_id = $1;")
+    .bind(guild)
+    .fetch_all(db)
+    .await
+}
+
+/// Every distinct (guild, channel) subscribed to any agency's alerts (used by `/broadcast`).
+pub async fn get_all_alert_channels(
+  db: impl Executor<'_, Database = Postgres>,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+  sqlx::query_as::<_, (i64, i64)>("SELECT DISTINCT guild_id, channel_id FROM alert_channels;")
+    .fetch_all(db)
+    .await
+}
+
+/// Atomically claims a Metra alert by inserting it; `true` only for the caller that inserted it.
+pub async fn claim_metra_alert(
+  db: impl Executor<'_, Database = Postgres>,
+  alert: &MetraAlert,
+) -> Result<bool, sqlx::Error> {
+  let result = sqlx::query(
+    "INSERT INTO metra_alerts(alert_id, headline, description, url, routes)
+     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (alert_id) DO NOTHING;",
+  )
+  .bind(&alert.id)
+  .bind(&alert.headline)
+  .bind(&alert.description)
+  .bind(&alert.url)
+  .bind(&alert.routes)
+  .execute(db)
+  .await?;
+  Ok(result.rows_affected() == 1)
+}
+
+pub async fn set_metra_alert_published_count(
+  db: impl Executor<'_, Database = Postgres>,
+  alert_id: &str,
+  publish_count: i32,
+) -> Result<(), sqlx::Error> {
+  sqlx::query("UPDATE metra_alerts SET published_to = $2 WHERE alert_id = $1;")
+    .bind(alert_id)
+    .bind(publish_count)
+    .execute(db)
+    .await?;
+  Ok(())
+}
+
+/// Ids among `ids` that are already stored.
+pub async fn known_metra_alert_ids(
+  db: impl Executor<'_, Database = Postgres>,
+  ids: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+  sqlx::query_scalar::<_, String>("SELECT alert_id FROM metra_alerts WHERE alert_id = ANY($1);")
+    .bind(ids)
     .fetch_all(db)
     .await
 }

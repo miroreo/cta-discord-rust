@@ -1,10 +1,11 @@
 # Subscriptions: alerts and per-agency reports
 
-A server chooses, for each feed, which channel it is posted in. There are five feeds:
+A server chooses, for each feed, which channel it is posted in. There are five feeds (key is the id used in `/subscribe`'s custom ids):
 
 | Feed | Key | What it posts |
 | --- | --- | --- |
-| Service alerts | `alerts` | CTA alerts as they are published |
+| CTA service alerts | `alerts` | CTA alerts as they are published |
+| Metra service alerts | `metra_alerts` | Metra alerts as they are published |
 | CTA Rail daily report | `cta_rail` | Yesterday's on-time performance |
 | CTA Bus daily report | `cta_bus` | same |
 | Metra daily report | `metra` | same |
@@ -24,7 +25,7 @@ others get a refusal. It opens a private (ephemeral) panel:
    The bot posts a short note in the channel first; if it can't, the channel is rejected and nothing is saved.
 3. **Turn off** button: turns the selected feed off.
 
-The summary at the top lists all five feeds with their channel, or "off". Every change saves
+The summary at the top lists every feed with their channel, or "off". Every change saves
 immediately and the panel is redrawn from the database, so no state is kept between interactions.
 The selected feed is carried in the custom id of the channel menu and the button
 (`subscribe:channel:<key>`, `subscribe:off:<key>`). A panel left open from before a bot update
@@ -34,12 +35,12 @@ Code: `src/commands/subscribe.rs`.
 
 ## Storage
 
-- **Alerts** use the existing `guilds` columns: `alert_channel` is the channel and `has_alerts` is on/off.
-  Turning alerts off keeps the channel but sets `has_alerts = false`.
+- **Alerts** use `alert_channels (guild_id, agency, channel_id)`, primary key `(guild_id, agency)`, with
+  `agency` = `cta` or `metra`. A row means "post this agency's alerts to this channel"; no row means off.
+  Turning alerts off deletes the row. The old `guilds.has_alerts` / `guilds.alert_channel` columns are no longer read.
 - **Reports** use `otp_report_channels (guild_id, agency, channel_id)`, primary key `(guild_id, agency)`.
   A row means "post this agency's report to this channel"; no row means off. Turning a report off deletes the row.
-- A server that only subscribes to reports still gets a `guilds` row (required by the foreign key),
-  with `has_alerts = false`, so it receives no alerts.
+- Any subscription creates a `guilds` row if needed (required by the foreign keys).
 
 Migration `20261227000000_per_agency_report_channels.sql` creates the table, copies every existing
 report subscription to all four agencies (to the channel the report used before:
@@ -49,6 +50,21 @@ Before this change, one shared channel and one on/off switch covered all agencie
 Daily reports are **opt-in**. `20261227020000_report_channels_opt_in.sql` runs right after and empties
 `otp_report_channels`, so servers upgrading from before the reports existed are not enrolled
 automatically; they choose in `/subscribe`. Service alerts are unaffected.
+
+Migration `20261227030000_split_alert_channels_by_agency.sql` creates `alert_channels`, copies every
+server that had alerts on into a `cta` row, and creates `metra_alerts` (below).
+
+## Alert posting
+
+- **CTA**: `watcher::watch` polls CTA's alerts API every 10 s; new alerts are claimed in `current_alerts`
+  (integer ids) and posted to every `cta` channel.
+- **Metra**: `watcher::watch_metra` polls `gtfspublic.metrarr.com/gtfs/alerts` (Metra's JSON GTFS-realtime
+  alerts, bearer `METRA_GTFS_TOKEN`, same as the collector) every 60 s. Metra ids are strings, so alerts are
+  claimed in `metra_alerts` and posted to every `metra` channel. Without the token it logs and stays off.
+  Parsing is in `src/metra/alerts.rs`. Only new ids are posted; edits to an already-seen alert are not reposted
+  (same as CTA). The first run posts all currently active alerts.
+- `/alerts agency:<CTA|Metra>` shows the current alerts of either agency on demand.
+- `/broadcast` goes to every distinct subscribed channel, whichever agency.
 
 ## Daily report posting
 
