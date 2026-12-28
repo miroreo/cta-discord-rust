@@ -8,7 +8,6 @@ A server chooses, for each feed, which channel it is posted in. There are five f
 | CTA Rail daily report | `cta_rail` | Yesterday's on-time performance |
 | CTA Bus daily report | `cta_bus` | same |
 | Metra daily report | `metra` | same |
-| Pace daily report | `pace` | same |
 
 Each feed has its own channel and can be turned off on its own. Several feeds may share a channel.
 

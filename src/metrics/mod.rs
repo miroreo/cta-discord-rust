@@ -58,7 +58,9 @@ impl Agency {
     }
   }
 
-  pub const ALL: [Agency; 4] = [Agency::CtaRail, Agency::CtaBus, Agency::Metra, Agency::Pace];
+  /// The agencies offered to users (`/ontime`, `/subscribe`, the daily post). Pace is left out
+  /// while it is disabled; `parse` still accepts it so existing rows keep loading.
+  pub const ALL: [Agency; 3] = [Agency::CtaRail, Agency::CtaBus, Agency::Metra];
 
   /// Seconds late (inclusive) that still counts as on time.
   pub fn late_threshold_secs(self) -> i32 {
@@ -142,6 +144,12 @@ mod tests {
     let late = Chicago.with_ymd_and_hms(2026, 12, 12, 8, 2, 30).unwrap();
     assert_eq!(delay_secs(sched, late), 150);
     assert_eq!(delay_secs(late, sched), -150);
+  }
+
+  #[test]
+  fn pace_is_not_offered_to_users() {
+    assert!(!Agency::ALL.contains(&Agency::Pace));
+    assert_eq!(Agency::parse("pace"), Some(Agency::Pace));
   }
 
   #[test]

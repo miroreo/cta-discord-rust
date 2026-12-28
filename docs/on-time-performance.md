@@ -61,6 +61,10 @@ collector is off. The static schedule is public (`schedules.metrarail.com/gtfs/s
 
 ### Pace (`src/metrics/pace.rs`) - experimental, off by default
 
+**Currently disabled for users:** Pace is not in `Agency::ALL`, so it is not offered in `/ontime`,
+`/subscribe` or the daily post. The collector below still exists and only runs with
+`PACE_OTP_ENABLED=1`. To bring Pace back, add `Agency::Pace` to `Agency::ALL`.
+
 Pace has **no official realtime feed**. Its public Bus Tracker (an IBS "OnRoute WebWatch" site)
 shows, per stop, the next buses' scheduled and predicted times together, so no GTFS matching is
 needed. This uses that site's own page endpoints, which is unofficial, so it is deliberately gentle:
