@@ -1,6 +1,9 @@
-//! `/subscribe`: a private setup panel where a server picks a channel and which feeds it gets
-//! (CTA service alerts, the daily on-time performance report). Every change in the panel is saved
-//! straight away, so no state is kept between interactions: the panel is redrawn from the database.
+//! `/subscribe`: a private setup panel where a server chooses, for each feed, which channel it is
+//! posted in: CTA service alerts and the daily on-time report of each agency. The panel edits one
+//! feed at a time (picked in the first menu and carried in the other components' custom ids), every
+//! change is saved straight away, and the panel is always redrawn from the database.
+
+use std::collections::HashMap;
 
 use serenity::all::{
   ButtonStyle, ChannelId, ChannelType, CommandInteraction, ComponentInteraction,
@@ -11,95 +14,163 @@ use serenity::all::{
 use serenity::builder::CreateCommand;
 use sqlx::{Pool, Postgres};
 
+use crate::metrics::Agency;
 use crate::CTAShared;
 
-const CHANNEL_MENU: &str = "subscribe:channel";
-const FEATURE_MENU: &str = "subscribe:features";
-const REMOVE_BUTTON: &str = "subscribe:remove";
-const FEATURE_ALERTS: &str = "alerts";
-const FEATURE_ONTIME: &str = "ontime";
+const TARGET_MENU: &str = "subscribe:target";
+const CHANNEL_MENU: &str = "subscribe:channel:";
+const OFF_BUTTON: &str = "subscribe:off:";
 
-/// What a server currently receives.
-#[derive(Debug, Clone, PartialEq)]
+/// One thing a server can subscribe to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+  Alerts,
+  Report(Agency),
+}
+
+impl Target {
+  fn all() -> Vec<Target> {
+    std::iter::once(Target::Alerts)
+      .chain(Agency::ALL.into_iter().map(Target::Report))
+      .collect()
+  }
+
+  fn key(self) -> &'static str {
+    match self {
+      Target::Alerts => "alerts",
+      Target::Report(a) => a.as_str(),
+    }
+  }
+
+  fn parse(key: &str) -> Option<Self> {
+    if key == "alerts" {
+      Some(Target::Alerts)
+    } else {
+      Agency::parse(key).map(Target::Report)
+    }
+  }
+
+  fn label(self) -> String {
+    match self {
+      Target::Alerts => "Service alerts".to_string(),
+      Target::Report(a) => format!("{} daily report", a.display_name()),
+    }
+  }
+
+  fn blurb(self) -> &'static str {
+    match self {
+      Target::Alerts => "CTA alerts as they are published",
+      Target::Report(_) => "Yesterday's on-time performance, posted each morning",
+    }
+  }
+}
+
+/// Where each feed is currently posted; a feed that is off has no channel.
+#[derive(Debug, Clone, Default, PartialEq)]
 struct State {
-  channel: Option<i64>,
-  alerts: bool,
-  ontime: bool,
+  alerts: Option<i64>,
+  reports: HashMap<Agency, i64>,
 }
 
 impl State {
-  /// Shown for a server that hasn't set up yet: both feeds on once a channel is chosen.
-  fn fresh() -> Self {
-    State { channel: None, alerts: true, ontime: true }
+  fn channel(&self, target: Target) -> Option<i64> {
+    match target {
+      Target::Alerts => self.alerts,
+      Target::Report(a) => self.reports.get(&a).copied(),
+    }
   }
 }
 
 async fn load_state(db: &Pool<Postgres>, guild: GuildId) -> Result<State, sqlx::Error> {
-  let row = sqlx::query_as::<_, (Option<i64>, bool, bool)>(
-    "SELECT g.alert_channel, COALESCE(g.has_alerts, false), COALESCE(o.enabled, g.has_alerts, false)
-     FROM guilds g LEFT JOIN otp_guilds o ON o.guild_id = g.guild_id
-     WHERE g.guild_id = $1;",
+  let guild = guild.get() as i64;
+  let alerts = sqlx::query_scalar::<_, Option<i64>>(
+    "SELECT alert_channel FROM guilds WHERE guild_id = $1 AND COALESCE(has_alerts, false);",
   )
-  .bind(guild.get() as i64)
+  .bind(guild)
   .fetch_optional(db)
+  .await?
+  .flatten();
+  let rows = sqlx::query_as::<_, (String, i64)>(
+    "SELECT agency, channel_id FROM otp_report_channels WHERE guild_id = $1;",
+  )
+  .bind(guild)
+  .fetch_all(db)
   .await?;
-  Ok(row.map_or_else(State::fresh, |(channel, alerts, ontime)| State { channel, alerts, ontime }))
+  let reports = rows
+    .into_iter()
+    .filter_map(|(agency, channel)| Agency::parse(&agency).map(|a| (a, channel)))
+    .collect();
+  Ok(State { alerts, reports })
 }
 
-/// Sets the channel, registering the server if it's new (with the feeds on).
+/// Posts `target` to `channel`, registering the server if it's new.
 async fn save_channel(
   db: &Pool<Postgres>,
   guild: GuildId,
   name: Option<&str>,
+  target: Target,
   channel: ChannelId,
-  state: &State,
 ) -> Result<(), sqlx::Error> {
   let mut tx = db.begin().await?;
-  sqlx::query(
-    "INSERT INTO guilds(guild_id, guild_name, has_alerts, alert_channel) VALUES ($1, $2, $3, $4)
-     ON CONFLICT (guild_id) DO UPDATE SET
-       alert_channel = EXCLUDED.alert_channel,
-       guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
-  )
-  .bind(guild.get() as i64)
-  .bind(name)
-  .bind(state.alerts)
-  .bind(channel.get() as i64)
-  .execute(&mut *tx)
-  .await?;
-  // The report follows the alert channel unless a channel was set by hand; this panel owns it.
-  sqlx::query(
-    "INSERT INTO otp_guilds(guild_id, channel_id, enabled) VALUES ($1, NULL, $2)
-     ON CONFLICT (guild_id) DO UPDATE SET channel_id = NULL;",
-  )
-  .bind(guild.get() as i64)
-  .bind(state.ontime)
-  .execute(&mut *tx)
-  .await?;
+  let (guild, channel) = (guild.get() as i64, channel.get() as i64);
+  match target {
+    Target::Alerts => {
+      sqlx::query(
+        "INSERT INTO guilds(guild_id, guild_name, has_alerts, alert_channel) VALUES ($1, $2, true, $3)
+         ON CONFLICT (guild_id) DO UPDATE SET
+           has_alerts = true,
+           alert_channel = EXCLUDED.alert_channel,
+           guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
+      )
+      .bind(guild)
+      .bind(name)
+      .bind(channel)
+      .execute(&mut *tx)
+      .await?;
+    }
+    Target::Report(agency) => {
+      // A server that only wants reports isn't subscribed to alerts (has_alerts stays off).
+      sqlx::query(
+        "INSERT INTO guilds(guild_id, guild_name, has_alerts) VALUES ($1, $2, false)
+         ON CONFLICT (guild_id) DO UPDATE SET
+           guild_name = COALESCE(EXCLUDED.guild_name, guilds.guild_name);",
+      )
+      .bind(guild)
+      .bind(name)
+      .execute(&mut *tx)
+      .await?;
+      sqlx::query(
+        "INSERT INTO otp_report_channels(guild_id, agency, channel_id) VALUES ($1, $2, $3)
+         ON CONFLICT (guild_id, agency) DO UPDATE SET channel_id = EXCLUDED.channel_id;",
+      )
+      .bind(guild)
+      .bind(agency.as_str())
+      .bind(channel)
+      .execute(&mut *tx)
+      .await?;
+    }
+  }
   tx.commit().await
 }
 
-async fn save_features(
-  db: &Pool<Postgres>,
-  guild: GuildId,
-  alerts: bool,
-  ontime: bool,
-) -> Result<(), sqlx::Error> {
-  let mut tx = db.begin().await?;
-  sqlx::query("UPDATE guilds SET has_alerts = $2 WHERE guild_id = $1;")
-    .bind(guild.get() as i64)
-    .bind(alerts)
-    .execute(&mut *tx)
-    .await?;
-  sqlx::query(
-    "INSERT INTO otp_guilds(guild_id, channel_id, enabled) VALUES ($1, NULL, $2)
-     ON CONFLICT (guild_id) DO UPDATE SET enabled = EXCLUDED.enabled;",
-  )
-  .bind(guild.get() as i64)
-  .bind(ontime)
-  .execute(&mut *tx)
-  .await?;
-  tx.commit().await
+async fn turn_off(db: &Pool<Postgres>, guild: GuildId, target: Target) -> Result<(), sqlx::Error> {
+  let guild = guild.get() as i64;
+  match target {
+    Target::Alerts => {
+      sqlx::query("UPDATE guilds SET has_alerts = false WHERE guild_id = $1;")
+        .bind(guild)
+        .execute(db)
+        .await?;
+    }
+    Target::Report(agency) => {
+      sqlx::query("DELETE FROM otp_report_channels WHERE guild_id = $1 AND agency = $2;")
+        .bind(guild)
+        .bind(agency.as_str())
+        .execute(db)
+        .await?;
+    }
+  }
+  Ok(())
 }
 
 fn can_manage(member: Option<&Member>) -> bool {
@@ -108,22 +179,18 @@ fn can_manage(member: Option<&Member>) -> bool {
     .is_some_and(|p| p.contains(Permissions::MANAGE_GUILD) || p.contains(Permissions::ADMINISTRATOR))
 }
 
-fn on_off(v: bool) -> &'static str {
-  if v { "on" } else { "off" }
-}
-
-fn describe(state: &State, note: Option<&str>) -> String {
-  let channel = state
-    .channel
-    .map_or_else(|| "not set".to_string(), |c| format!("<#{c}>"));
-  let mut out = format!(
-    "**Alert subscription**\nChannel: {channel}\nService alerts: **{}**\nDaily on-time report: **{}**",
-    on_off(state.alerts),
-    on_off(state.ontime)
-  );
-  if state.channel.is_none() {
-    out.push_str("\n\nPick a channel to start. Changes save as soon as you make them.");
+fn describe(state: &State, selected: Target, note: Option<&str>) -> String {
+  let mut out = String::from("**CTA bot subscriptions**\n");
+  for target in Target::all() {
+    let place = state
+      .channel(target)
+      .map_or_else(|| "off".to_string(), |c| format!("<#{c}>"));
+    out.push_str(&format!("{}: {place}\n", target.label()));
   }
+  out.push_str(&format!(
+    "\nEditing **{}**. Pick a channel below to turn it on or move it. Changes save as soon as you make them.",
+    selected.label()
+  ));
   if let Some(note) = note {
     out.push_str("\n\n");
     out.push_str(note);
@@ -131,48 +198,49 @@ fn describe(state: &State, note: Option<&str>) -> String {
   out
 }
 
-fn components(state: &State) -> Vec<CreateActionRow> {
-  let channel_menu = CreateSelectMenu::new(
-    CHANNEL_MENU,
-    CreateSelectMenuKind::Channel {
-      channel_types: Some(vec![ChannelType::Text, ChannelType::News]),
-      default_channels: state.channel.map(|c| vec![ChannelId::new(c as u64)]),
+fn components(state: &State, selected: Target) -> Vec<CreateActionRow> {
+  let target_menu = CreateSelectMenu::new(
+    TARGET_MENU,
+    CreateSelectMenuKind::String {
+      options: Target::all()
+        .into_iter()
+        .map(|t| {
+          CreateSelectMenuOption::new(t.label(), t.key())
+            .description(t.blurb())
+            .default_selection(t == selected)
+        })
+        .collect(),
     },
   )
-  .placeholder("Channel for posts")
+  .placeholder("What to set up")
   .min_values(1)
   .max_values(1);
-  let feature_menu = CreateSelectMenu::new(
-    FEATURE_MENU,
-    CreateSelectMenuKind::String {
-      options: vec![
-        CreateSelectMenuOption::new("Service alerts", FEATURE_ALERTS)
-          .description("CTA alerts as they are published")
-          .default_selection(state.alerts),
-        CreateSelectMenuOption::new("Daily on-time report", FEATURE_ONTIME)
-          .description("Yesterday's on-time performance, posted each morning")
-          .default_selection(state.ontime),
-      ],
+  let current = state.channel(selected);
+  let channel_menu = CreateSelectMenu::new(
+    format!("{CHANNEL_MENU}{}", selected.key()),
+    CreateSelectMenuKind::Channel {
+      channel_types: Some(vec![ChannelType::Text, ChannelType::News]),
+      default_channels: current.map(|c| vec![ChannelId::new(c as u64)]),
     },
   )
-  .placeholder("What to post")
-  .min_values(0)
-  .max_values(2);
-  let remove = CreateButton::new(REMOVE_BUTTON)
-    .label("Unsubscribe")
+  .placeholder(format!("Channel for {}", selected.label().to_lowercase()))
+  .min_values(1)
+  .max_values(1);
+  let off = CreateButton::new(format!("{OFF_BUTTON}{}", selected.key()))
+    .label(format!("Turn off {}", selected.label().to_lowercase()))
     .style(ButtonStyle::Danger)
-    .disabled(!state.alerts && !state.ontime);
+    .disabled(current.is_none());
   vec![
+    CreateActionRow::SelectMenu(target_menu),
     CreateActionRow::SelectMenu(channel_menu),
-    CreateActionRow::SelectMenu(feature_menu),
-    CreateActionRow::Buttons(vec![remove]),
+    CreateActionRow::Buttons(vec![off]),
   ]
 }
 
-fn panel(state: &State, note: Option<&str>) -> CreateInteractionResponseMessage {
+fn panel(state: &State, selected: Target, note: Option<&str>) -> CreateInteractionResponseMessage {
   CreateInteractionResponseMessage::new()
-    .content(describe(state, note))
-    .components(components(state))
+    .content(describe(state, selected, note))
+    .components(components(state, selected))
 }
 
 async fn db_of(ctx: &Context) -> Pool<Postgres> {
@@ -191,7 +259,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> CreateInteracti
       .ephemeral(true);
   }
   match load_state(&db_of(ctx).await, guild).await {
-    Ok(state) => panel(&state, None).ephemeral(true),
+    Ok(state) => panel(&state, Target::Alerts, None).ephemeral(true),
     Err(e) => {
       println!("/subscribe couldn't load state: {e}");
       CreateInteractionResponseMessage::new()
@@ -203,50 +271,51 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> CreateInteracti
 
 /// Handles the panel's menus and button. Always redraws the panel from what is now saved.
 pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInteractionResponse {
-  let reply = |state: &State, note: Option<&str>| {
-    CreateInteractionResponse::UpdateMessage(panel(state, note))
+  let reply = |state: &State, target: Target, note: Option<&str>| {
+    CreateInteractionResponse::UpdateMessage(panel(state, target, note))
   };
+  let id = c.data.custom_id.as_str();
+  // The feed being edited rides in the custom id of the channel menu and the button.
+  let mut selected = id
+    .strip_prefix(CHANNEL_MENU)
+    .or_else(|| id.strip_prefix(OFF_BUTTON))
+    .and_then(Target::parse)
+    .unwrap_or(Target::Alerts);
   let Some(guild) = c.guild_id else {
-    return reply(&State::fresh(), Some("Run this in a server."));
+    return reply(&State::default(), selected, Some("Run this in a server."));
   };
   let db = db_of(ctx).await;
   let state = match load_state(&db, guild).await {
     Ok(s) => s,
     Err(e) => {
       println!("/subscribe couldn't load state: {e}");
-      return reply(&State::fresh(), Some("Couldn't load settings right now."));
+      return reply(&State::default(), selected, Some("Couldn't load settings right now."));
     }
   };
   if !can_manage(c.member.as_ref()) {
-    return reply(&state, Some("You need the Manage Server permission to change this."));
+    return reply(&state, selected, Some("You need the Manage Server permission to change this."));
   }
 
-  let outcome: Result<Option<&str>, String> = match (&c.data.kind, c.data.custom_id.as_str()) {
-    (ComponentInteractionDataKind::ChannelSelect { values }, CHANNEL_MENU) => match values.first() {
-      None => Ok(None),
-      Some(&channel) => set_channel(ctx, &db, guild, channel, &state).await.map(|()| Some("Saved.")),
-    },
-    (ComponentInteractionDataKind::StringSelect { values }, FEATURE_MENU) => {
-      if state.channel.is_none() {
-        Ok(Some("Pick a channel first."))
-      } else {
-        let alerts = values.iter().any(|v| v == FEATURE_ALERTS);
-        let ontime = values.iter().any(|v| v == FEATURE_ONTIME);
-        save_features(&db, guild, alerts, ontime)
+  let outcome: Result<Option<&str>, String> = match &c.data.kind {
+    ComponentInteractionDataKind::StringSelect { values } if id == TARGET_MENU => {
+      if let Some(target) = values.first().and_then(|v| Target::parse(v)) {
+        selected = target;
+      }
+      Ok(None)
+    }
+    ComponentInteractionDataKind::ChannelSelect { values } if id.starts_with(CHANNEL_MENU) => {
+      match values.first() {
+        None => Ok(None),
+        Some(&channel) => set_channel(ctx, &db, guild, selected, channel)
           .await
-          .map(|()| Some("Saved."))
-          .map_err(|e| e.to_string())
+          .map(|()| Some("Saved.")),
       }
     }
-    (ComponentInteractionDataKind::Button, REMOVE_BUTTON) => {
-      if state.channel.is_none() {
-        Ok(None)
-      } else {
-        save_features(&db, guild, false, false)
-          .await
-          .map(|()| Some("Unsubscribed. Pick a feature above to start again."))
-          .map_err(|e| e.to_string())
-      }
+    ComponentInteractionDataKind::Button if id.starts_with(OFF_BUTTON) => {
+      turn_off(&db, guild, selected)
+        .await
+        .map(|()| Some("Turned off."))
+        .map_err(|e| e.to_string())
     }
     _ => Ok(None),
   };
@@ -258,7 +327,7 @@ pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInterac
     }
   };
   let state = load_state(&db, guild).await.unwrap_or(state);
-  reply(&state, note.as_deref())
+  reply(&state, selected, note.as_deref())
 }
 
 fn e_to_note(error: &str) -> String {
@@ -275,25 +344,28 @@ async fn set_channel(
   ctx: &Context,
   db: &Pool<Postgres>,
   guild: GuildId,
+  target: Target,
   channel: ChannelId,
-  state: &State,
 ) -> Result<(), String> {
   channel
     .say(
       &ctx.http,
-      "This channel is now set up for CTA bot posts. Use /subscribe to change it.",
+      format!(
+        "{} will now be posted in this channel. Use /subscribe to change it.",
+        target.label()
+      ),
     )
     .await
     .map_err(|_| "note: I can't post in that channel. Give me Send Messages there, or pick another.".to_string())?;
   let name = guild.to_partial_guild(&ctx.http).await.ok().map(|g| g.name);
-  save_channel(db, guild, name.as_deref(), channel, state)
+  save_channel(db, guild, name.as_deref(), target, channel)
     .await
     .map_err(|e| e.to_string())
 }
 
 pub fn register() -> CreateCommand {
   CreateCommand::new("subscribe")
-    .description("Set up this server to receive CTA service alerts and the daily on-time report.")
+    .description("Choose where this server gets CTA service alerts and each agency's daily on-time report.")
     .default_member_permissions(Permissions::MANAGE_GUILD)
     .contexts(vec![InteractionContext::Guild])
 }
@@ -303,20 +375,30 @@ mod tests {
   use super::*;
 
   #[test]
-  fn describes_a_fresh_server_and_prompts_for_a_channel() {
-    let text = describe(&State::fresh(), None);
-    assert!(text.contains("Channel: not set"));
-    assert!(text.contains("Pick a channel"));
+  fn describes_a_fresh_server_with_everything_off() {
+    let text = describe(&State::default(), Target::Alerts, None);
+    assert!(text.contains("Service alerts: off"));
+    assert!(text.contains("Metra daily report: off"));
+    assert!(text.contains("Editing **Service alerts**"));
   }
 
   #[test]
-  fn describes_a_configured_server() {
-    let state = State { channel: Some(42), alerts: true, ontime: false };
-    let text = describe(&state, Some("Saved."));
-    assert!(text.contains("<#42>"));
-    assert!(text.contains("Service alerts: **on**"));
-    assert!(text.contains("Daily on-time report: **off**"));
+  fn describes_separate_channels_per_feed() {
+    let mut state = State { alerts: Some(42), ..State::default() };
+    state.reports.insert(Agency::Metra, 7);
+    let text = describe(&state, Target::Report(Agency::Metra), Some("Saved."));
+    assert!(text.contains("Service alerts: <#42>"));
+    assert!(text.contains("Metra daily report: <#7>"));
+    assert!(text.contains("CTA Rail daily report: off"));
     assert!(text.ends_with("Saved."));
+  }
+
+  #[test]
+  fn target_keys_round_trip() {
+    for t in Target::all() {
+      assert_eq!(Target::parse(t.key()), Some(t));
+    }
+    assert_eq!(Target::parse("nope"), None);
   }
 
   #[test]
