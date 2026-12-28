@@ -13,7 +13,11 @@ Each feed has its own channel and can be turned off on its own. Several feeds ma
 
 ## `/subscribe`
 
-Needs the Manage Server permission. It opens a private (ephemeral) panel:
+Needs the Manage Server permission, or being the bot's owner (the owner of the Discord application),
+who can run it in any server to set it up on that server's behalf. The permission is checked in code on
+the command and on every menu/button press, not through Discord's command permissions: those would
+hide the command from the owner in servers where they lack Manage Server, so everyone sees it and
+others get a refusal. It opens a private (ephemeral) panel:
 
 1. **What to set up** menu: picks the feed being edited.
 2. **Channel** menu: picks the channel for that feed. Choosing one turns the feed on, or moves it.
