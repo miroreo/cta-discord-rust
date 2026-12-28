@@ -6,13 +6,12 @@
 use std::collections::HashMap;
 
 use serenity::all::{
-  ButtonStyle, Channel, ChannelId, ChannelType, CommandInteraction, ComponentInteraction,
+  ButtonStyle, ChannelId, ChannelType, CommandInteraction, ComponentInteraction,
   ComponentInteractionDataKind, Context, CreateActionRow, CreateButton, CreateInteractionResponse,
   CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind,
-  CreateSelectMenuOption, GuildId, InteractionContext, Member, Permissions, ResolvedValue,
+  CreateSelectMenuOption, GuildId, InteractionContext, Member, Permissions,
 };
-use serenity::builder::{CreateCommand, CreateCommandOption};
-use serenity::model::application::CommandOptionType;
+use serenity::builder::CreateCommand;
 use sqlx::{Pool, Postgres};
 
 use crate::metrics::Agency;
@@ -364,132 +363,6 @@ async fn set_channel(
     .map_err(|e| e.to_string())
 }
 
-/// Whether the command's user owns the bot's Discord application.
-async fn is_bot_owner(ctx: &Context, command: &CommandInteraction) -> bool {
-  match ctx.http.get_current_application_info().await {
-    Ok(info) => info.owner.is_some_and(|owner| owner.id == command.user.id),
-    Err(e) => {
-      println!("Couldn't get current application info: {e}");
-      false
-    }
-  }
-}
-
-fn ephemeral(text: impl Into<String>) -> CreateInteractionResponseMessage {
-  CreateInteractionResponseMessage::new().content(text).ephemeral(true)
-}
-
-fn parse_id(text: &str) -> Option<u64> {
-  text
-    .trim()
-    .trim_start_matches("<#")
-    .trim_end_matches('>')
-    .parse::<u64>()
-    .ok()
-    .filter(|&n| n != 0)
-}
-
-/// `/subscribe-for`: the bot owner shows, sets or turns off a feed for any server the bot is in.
-pub async fn run_for(ctx: &Context, command: &CommandInteraction) -> CreateInteractionResponseMessage {
-  if !is_bot_owner(ctx, command).await {
-    return ephemeral("Only the bot owner can use this.");
-  }
-  let (mut server, mut feed, mut channel, mut off) = (None, None, None, false);
-  for option in command.data.options() {
-    match (option.name, option.value) {
-      ("server", ResolvedValue::String(v)) => server = Some(v),
-      ("feed", ResolvedValue::String(v)) => feed = Some(v),
-      ("channel", ResolvedValue::String(v)) => channel = Some(v),
-      ("off", ResolvedValue::Boolean(v)) => off = v,
-      _ => {}
-    }
-  }
-  let Some(guild) = server.and_then(parse_id).map(GuildId::new) else {
-    return ephemeral("`server` must be a server ID.");
-  };
-  let db = db_of(ctx).await;
-  let name = match guild.to_partial_guild(&ctx.http).await {
-    Ok(g) => g.name,
-    Err(_) => return ephemeral("I'm not in that server (or the ID is wrong)."),
-  };
-  let target = match feed {
-    Some(f) => match Target::parse(f) {
-      Some(t) => Some(t),
-      None => return ephemeral("Unknown feed."),
-    },
-    None => None,
-  };
-  if channel.is_some() && off {
-    return ephemeral("Give either `channel` or `off`, not both.");
-  }
-  let mut note = None;
-  if channel.is_some() || off {
-    let Some(target) = target else {
-      return ephemeral("Pick a `feed` to change.");
-    };
-    if let Some(channel) = channel {
-      let Some(channel) = parse_id(channel).map(ChannelId::new) else {
-        return ephemeral("`channel` must be a channel ID.");
-      };
-      match channel.to_channel(&ctx.http).await {
-        Ok(Channel::Guild(c)) if c.guild_id == guild => {}
-        _ => return ephemeral("That channel isn't in that server."),
-      }
-      if let Err(e) = set_channel(ctx, &db, guild, target, channel).await {
-        return ephemeral(e_to_note(&e));
-      }
-      println!("owner {} set {} for guild {guild} to {channel}", command.user.id, target.key());
-      note = Some(format!("Set {} to <#{channel}>.", target.label()));
-    } else {
-      if let Err(e) = turn_off(&db, guild, target).await {
-        println!("/subscribe-for couldn't save: {e}");
-        return ephemeral("Couldn't save that right now.");
-      }
-      println!("owner {} turned off {} for guild {guild}", command.user.id, target.key());
-      note = Some(format!("Turned off {}.", target.label()));
-    }
-  }
-  match load_state(&db, guild).await {
-    Ok(state) => ephemeral(describe_for(&name, guild, &state, note.as_deref())),
-    Err(e) => {
-      println!("/subscribe-for couldn't load state: {e}");
-      ephemeral("Couldn't load settings right now.")
-    }
-  }
-}
-
-fn describe_for(name: &str, guild: GuildId, state: &State, note: Option<&str>) -> String {
-  let mut out = format!("**{name}** (`{guild}`)\n");
-  for t in Target::all() {
-    let place = state.channel(t).map_or_else(|| "off".to_string(), |c| format!("<#{c}>"));
-    out.push_str(&format!("{}: {place}\n", t.label()));
-  }
-  if let Some(note) = note {
-    out.push('\n');
-    out.push_str(note);
-  }
-  out
-}
-
-pub fn register_for() -> CreateCommand {
-  let mut feed = CreateCommandOption::new(CommandOptionType::String, "feed", "Which feed to change");
-  for t in Target::all() {
-    feed = feed.add_string_choice(t.label(), t.key());
-  }
-  CreateCommand::new("subscribe-for")
-    .description("(Admin Command) Show or change another server's subscriptions.")
-    .add_option(
-      CreateCommandOption::new(CommandOptionType::String, "server", "ID of the server").required(true),
-    )
-    .add_option(feed)
-    .add_option(CreateCommandOption::new(
-      CommandOptionType::String,
-      "channel",
-      "Channel ID in that server to post the feed in",
-    ))
-    .add_option(CreateCommandOption::new(CommandOptionType::Boolean, "off", "Turn the feed off"))
-}
-
 pub fn register() -> CreateCommand {
   CreateCommand::new("subscribe")
     .description("Choose where this server gets CTA service alerts and each agency's daily on-time report.")
@@ -518,25 +391,6 @@ mod tests {
     assert!(text.contains("Metra daily report: <#7>"));
     assert!(text.contains("CTA Rail daily report: off"));
     assert!(text.ends_with("Saved."));
-  }
-
-  #[test]
-  fn owner_summary_names_the_server_and_notes_the_change() {
-    let mut state = State::default();
-    state.reports.insert(Agency::Metra, 7);
-    let text = describe_for("Some Server", GuildId::new(99), &state, Some("Set it."));
-    assert!(text.starts_with("**Some Server** (`99`)"));
-    assert!(text.contains("Metra daily report: <#7>"));
-    assert!(text.contains("Service alerts: off"));
-    assert!(text.ends_with("Set it."));
-  }
-
-  #[test]
-  fn ids_parse_plain_or_as_channel_mentions() {
-    assert_eq!(parse_id(" 123 "), Some(123));
-    assert_eq!(parse_id("<#456>"), Some(456));
-    assert_eq!(parse_id("0"), None);
-    assert_eq!(parse_id("abc"), None);
   }
 
   #[test]
