@@ -20,7 +20,7 @@ pub const EARLY_THRESHOLD_SECS: i32 = -60;
 /// Arrivals later than this count as late. Metra's own standard is 5:59; we use 5 min for CTA/Pace.
 pub const LATE_THRESHOLD_SECS: i32 = 5 * 60;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Agency {
   CtaRail,
   CtaBus,

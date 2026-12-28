@@ -63,26 +63,29 @@ async fn claim_day(db: impl Executor<'_, Database = Postgres>, date: NaiveDate) 
   Ok(result.rows_affected() == 1)
 }
 
-/// (guild_id, channel_id) for every guild that should get the post.
-async fn target_channels(db: impl Executor<'_, Database = Postgres>) -> Result<Vec<(i64, i64)>, sqlx::Error> {
-  sqlx::query_as::<_, (i64, i64)>(
-    "SELECT g.guild_id, COALESCE(o.channel_id, g.alert_channel) AS channel_id
-     FROM guilds g LEFT JOIN otp_guilds o ON o.guild_id = g.guild_id
-     WHERE COALESCE(o.enabled, g.has_alerts, false)
-       AND COALESCE(o.channel_id, g.alert_channel) IS NOT NULL;",
+/// (guild_id, channel_id, agency) for every subscribed agency report.
+async fn target_channels(
+  db: impl Executor<'_, Database = Postgres>,
+) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
+  sqlx::query_as::<_, (i64, i64, String)>(
+    "SELECT guild_id, channel_id, agency FROM otp_report_channels ORDER BY guild_id, channel_id;",
   )
   .fetch_all(db)
   .await
 }
 
 /// One embed per agency that has data for `date`.
-async fn build_embeds(shared: &CTASharedData, date: NaiveDate) -> Result<Vec<CreateEmbed>, sqlx::Error> {
+async fn build_embeds(
+  shared: &CTASharedData,
+  date: NaiveDate,
+) -> Result<Vec<(Agency, CreateEmbed)>, sqlx::Error> {
   let mut embeds = Vec::new();
   for agency in Agency::ALL {
     let Some(text) = full_report(&shared.db, agency, date, date).await? else {
       continue;
     };
-    embeds.push(
+    embeds.push((
+      agency,
       CreateEmbed::new()
         .title(format!("{} on-time performance", agency.display_name()))
         .description(text)
@@ -90,9 +93,29 @@ async fn build_embeds(shared: &CTASharedData, date: NaiveDate) -> Result<Vec<Cre
           "{} · estimated from realtime data vs. the schedule",
           date.format("%A, %B %-d")
         ))),
-    );
+    ));
   }
   Ok(embeds)
+}
+
+/// Groups subscriptions by channel and picks the embeds each channel asked for, so a channel
+/// subscribed to several agencies gets a single message.
+fn plan_posts(
+  targets: &[(i64, i64, String)],
+  embeds: &[(Agency, CreateEmbed)],
+) -> Vec<(i64, i64, Vec<CreateEmbed>)> {
+  let mut posts: Vec<(i64, i64, Vec<CreateEmbed>)> = Vec::new();
+  for (guild, channel, agency) in targets {
+    let Some(agency) = Agency::parse(agency) else { continue };
+    let Some((_, embed)) = embeds.iter().find(|(a, _)| *a == agency) else {
+      continue;
+    };
+    match posts.iter_mut().find(|(g, c, _)| g == guild && c == channel) {
+      Some((_, _, list)) => list.push(embed.clone()),
+      None => posts.push((*guild, *channel, vec![embed.clone()])),
+    }
+  }
+  posts
 }
 
 async fn post_if_due(shared: &CTASharedData, http: &Http, hour: u32) -> Result<(), sqlx::Error> {
@@ -111,19 +134,16 @@ async fn post_if_due(shared: &CTASharedData, http: &Http, hour: u32) -> Result<(
     println!("OTP: no observations for {date}; nothing to post.");
     return Ok(());
   }
-  let channels = target_channels(&shared.db).await?;
+  let posts = plan_posts(&target_channels(&shared.db).await?, &embeds);
   let mut sent = 0;
-  for (guild_id, channel_id) in &channels {
-    let message = embeds
-      .iter()
-      .cloned()
-      .fold(CreateMessage::new(), CreateMessage::add_embed);
+  for (guild_id, channel_id, list) in &posts {
+    let message = list.iter().cloned().fold(CreateMessage::new(), CreateMessage::add_embed);
     match ChannelId::from(*channel_id as u64).send_message(http, message).await {
       Ok(_) => sent += 1,
       Err(e) => println!("OTP: couldn't post daily report to guild {guild_id}: {e}"),
     }
   }
-  println!("OTP: posted the {date} report to {sent}/{} guilds.", channels.len());
+  println!("OTP: posted the {date} report to {sent}/{} channels.", posts.len());
   Ok(())
 }
 
@@ -148,6 +168,24 @@ mod tests {
 
   fn at(d: u32, h: u32, m: u32) -> DateTime<Tz> {
     Chicago.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
+  }
+
+  #[test]
+  fn groups_agencies_by_channel_and_skips_agencies_without_data() {
+    let embeds = vec![
+      (Agency::CtaRail, CreateEmbed::new().title("rail")),
+      (Agency::Metra, CreateEmbed::new().title("metra")),
+    ];
+    let targets = vec![
+      (1, 10, "cta_rail".to_string()),
+      (1, 10, "metra".to_string()),
+      (1, 11, "cta_bus".to_string()), // no data -> no post
+      (2, 20, "metra".to_string()),
+    ];
+    let posts = plan_posts(&targets, &embeds);
+    assert_eq!(posts.len(), 2);
+    assert_eq!((posts[0].0, posts[0].1, posts[0].2.len()), (1, 10, 2));
+    assert_eq!((posts[1].0, posts[1].1, posts[1].2.len()), (2, 20, 1));
   }
 
   #[test]
