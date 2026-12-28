@@ -20,6 +20,7 @@ use thiserror::Error;
 
 pub const GTFS_ROUTE_TYPE_SUBWAY: u8 = 1;
 pub const GTFS_ROUTE_TYPE_RAIL: u8 = 2;
+pub const GTFS_ROUTE_TYPE_BUS: u8 = 3;
 
 /// A run is only anchored to a trip scheduled within this of the observed arrival time.
 const MAX_ANCHOR_DISTANCE_SECS: i64 = 15 * 60;
@@ -66,6 +67,17 @@ struct TripRow {
   route_id: String,
   service_id: String,
   trip_id: String,
+  #[serde(default)]
+  direction_id: String,
+}
+
+#[derive(Deserialize)]
+struct StopRow {
+  stop_id: String,
+  #[serde(default)]
+  stop_lat: String,
+  #[serde(default)]
+  stop_lon: String,
 }
 
 #[derive(Deserialize)]
@@ -109,28 +121,14 @@ pub struct RailSchedule {
   trips: HashMap<String, TripSchedule>,
   /// (route_id, stop_id) -> trips that serve the stop. Platform stop ids are direction-specific.
   by_stop: HashMap<(String, String), Vec<String>>,
-  /// (route_id, stop_id) pairs that look like real timepoints. CTA's bus schedule interpolates a
-  /// time for every stop, and only timepoints are held to the schedule, so only they can be scored.
-  timepoints: HashSet<(String, String)>,
+  /// (route_id, stop_id) pairs on a Chicago arterial cross street (bus routes only; see `grid`).
+  arterial_stops: HashSet<(String, String)>,
+  /// (route_id, stop_id) pairs where a meaningful share of the route's trips start or end.
+  terminals: HashSet<(String, String)>,
 }
 
-/// A stop needs this many trips on a route before it can be judged a timepoint.
-const MIN_TRIPS_FOR_TIMEPOINT: u32 = 10;
-/// Interpolated times land on a whole minute rarely (a few percent of trips); timepoints do so on
-/// most trips. This is the share of a route's trips at a stop that must be on a whole minute.
-const TIMEPOINT_WHOLE_MINUTE_SHARE: f64 = 0.4;
-
-/// `counts`: (route, stop) -> (trips with a time there, of which on a whole minute).
-fn timepoints_from(counts: &HashMap<(String, String), (u32, u32)>) -> HashSet<(String, String)> {
-  counts
-    .iter()
-    .filter(|(_, (total, whole))| {
-      *total >= MIN_TRIPS_FOR_TIMEPOINT
-        && f64::from(*whole) >= TIMEPOINT_WHOLE_MINUTE_SHARE * f64::from(*total)
-    })
-    .map(|(key, _)| key.clone())
-    .collect()
-}
+/// A stop is a terminal when at least this share of the trips serving it start or end there.
+const TERMINAL_SHARE: f64 = 0.2;
 
 /// "HH:MM:SS" where HH may exceed 23 for trips running past midnight.
 fn parse_gtfs_time(s: &str) -> Option<i64> {
@@ -226,15 +224,33 @@ impl RailSchedule {
     }
 
     // trip_id -> (route_id, service_id), rail trips only
+    let is_bus = route_type == GTFS_ROUTE_TYPE_BUS;
     let mut rail_trips: HashMap<String, (String, String)> = HashMap::new();
+    // Bus only: what is needed to find arterial stops (direction of each trip, stop order).
+    let mut trip_direction: HashMap<String, String> = HashMap::new();
     for row in csv_reader(zip.by_name("trips.txt")?).deserialize::<TripRow>() {
       let row = row?;
       if rail_routes.contains(&row.route_id) {
+        if is_bus {
+          trip_direction.insert(row.trip_id.clone(), row.direction_id);
+        }
         rail_trips.insert(row.trip_id, (row.route_id, row.service_id));
       }
     }
+    let mut stop_coords: HashMap<String, (f64, f64)> = HashMap::new();
+    if is_bus {
+      for row in csv_reader(zip.by_name("stops.txt")?).deserialize::<StopRow>() {
+        let row = row?;
+        if let (Ok(lat), Ok(lon)) = (row.stop_lat.parse::<f64>(), row.stop_lon.parse::<f64>()) {
+          stop_coords.insert(row.stop_id, (lat, lon));
+        }
+      }
+    }
+    if is_bus {
+      schedule.load_bus_stop_times(&mut zip, &rail_trips, &trip_direction, &stop_coords)?;
+      return Ok(schedule);
+    }
 
-    let mut whole_minute: HashMap<(String, String), (u32, u32)> = HashMap::new();
     for row in csv_reader(zip.by_name("stop_times.txt")?).deserialize::<StopTimeRow>() {
       let row = row?;
       let Some((route_id, service_id)) = rail_trips.get(&row.trip_id) else {
@@ -243,11 +259,6 @@ impl RailSchedule {
       let Some(secs) = parse_gtfs_time(&row.arrival_time) else {
         continue;
       };
-      let counted = whole_minute
-        .entry((route_id.clone(), row.stop_id.clone()))
-        .or_insert((0, 0));
-      counted.0 += 1;
-      counted.1 += u32::from(secs % 60 == 0);
       let trip = schedule
         .trips
         .entry(row.trip_id)
@@ -268,9 +279,140 @@ impl RailSchedule {
       trip.stops.entry(row.stop_id).or_insert(secs);
     }
 
-    schedule.timepoints = timepoints_from(&whole_minute);
     schedule.build_index();
     Ok(schedule)
+  }
+
+  /// Bus schedules: millions of stop times, of which only arterial non-terminal stops are ever
+  /// scored. Rather than hold them all (over a gigabyte), this reads the file in passes and keeps
+  /// only what is needed:
+  ///   1. the shape of each trip (first and last stop, length) and how many trips serve each stop;
+  ///   2. the stop order of one representative trip per route and direction, to find arterial stops;
+  ///   3. the scheduled times at the stops that ended up being scored.
+  fn load_bus_stop_times<R: Read + Seek>(
+    &mut self,
+    zip: &mut zip::ZipArchive<R>,
+    trips: &HashMap<String, (String, String)>,
+    direction: &HashMap<String, String>,
+    coords: &HashMap<String, (f64, f64)>,
+  ) -> Result<(), ScheduleError> {
+    struct Extent {
+      len: u32,
+      first: (u32, String, i64),
+      last: (u32, String),
+    }
+
+    // Pass 1.
+    let mut extents: HashMap<String, Extent> = HashMap::new();
+    let mut serving: HashMap<(String, String), u32> = HashMap::new();
+    for row in csv_reader(zip.by_name("stop_times.txt")?).deserialize::<StopTimeRow>() {
+      let row = row?;
+      let Some((route, _)) = trips.get(&row.trip_id) else { continue };
+      let Some(secs) = parse_gtfs_time(&row.arrival_time) else { continue };
+      *serving.entry((route.clone(), row.stop_id.clone())).or_default() += 1;
+      match extents.get_mut(&row.trip_id) {
+        Some(e) => {
+          e.len += 1;
+          if row.stop_sequence < e.first.0 {
+            e.first = (row.stop_sequence, row.stop_id.clone(), secs);
+          }
+          if row.stop_sequence > e.last.0 {
+            e.last = (row.stop_sequence, row.stop_id);
+          }
+        }
+        None => {
+          let first = (row.stop_sequence, row.stop_id.clone(), secs);
+          let last = (row.stop_sequence, row.stop_id);
+          extents.insert(row.trip_id, Extent { len: 1, first, last });
+        }
+      }
+    }
+
+    let mut ends: HashMap<(String, String), u32> = HashMap::new();
+    let mut longest: HashMap<(String, String), (u32, String)> = HashMap::new();
+    for (trip_id, e) in &extents {
+      let route = &trips[trip_id].0;
+      for stop in [&e.first.1, &e.last.1] {
+        *ends.entry((route.clone(), stop.clone())).or_default() += 1;
+      }
+      let key = (route.clone(), direction.get(trip_id).cloned().unwrap_or_default());
+      if longest.get(&key).is_none_or(|(len, _)| e.len > *len) {
+        longest.insert(key, (e.len, trip_id.clone()));
+      }
+    }
+    self.terminals = ends
+      .into_iter()
+      .filter(|(key, n)| {
+        serving
+          .get(key)
+          .is_some_and(|total| f64::from(*n) >= TERMINAL_SHARE * f64::from(*total))
+      })
+      .map(|(key, _)| key)
+      .collect();
+    let representatives: HashMap<String, String> = longest
+      .into_iter()
+      .map(|((route, _), (_, trip))| (trip, route))
+      .collect();
+
+    // Pass 2.
+    let mut sequences: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+    for row in csv_reader(zip.by_name("stop_times.txt")?).deserialize::<StopTimeRow>() {
+      let row = row?;
+      if representatives.contains_key(&row.trip_id) {
+        sequences.entry(row.trip_id).or_default().push((row.stop_sequence, row.stop_id));
+      }
+    }
+    for (trip_id, mut sequence) in sequences {
+      sequence.sort_by_key(|(order, _)| *order);
+      let stops: Vec<String> = sequence.into_iter().map(|(_, stop)| stop).collect();
+      let route = &representatives[&trip_id];
+      for stop in super::grid::arterial_stops(&stops, coords) {
+        self.arterial_stops.insert((route.clone(), stop));
+      }
+    }
+
+    // Pass 3.
+    let mut scored: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (route, stop) in self.arterial_stops.difference(&self.terminals) {
+      scored.entry(route).or_default().insert(stop);
+    }
+    let mut kept: HashMap<String, TripSchedule> = HashMap::with_capacity(extents.len());
+    for (trip_id, e) in extents {
+      let (route_id, service_id) = trips[&trip_id].clone();
+      kept.insert(
+        trip_id,
+        TripSchedule { route_id, service_id, stops: HashMap::new(), first: e.first, last: e.last },
+      );
+    }
+    for row in csv_reader(zip.by_name("stop_times.txt")?).deserialize::<StopTimeRow>() {
+      let row = row?;
+      let Some(trip) = kept.get_mut(&row.trip_id) else { continue };
+      let is_scored = scored
+        .get(trip.route_id.as_str())
+        .is_some_and(|stops| stops.contains(row.stop_id.as_str()));
+      if !is_scored {
+        continue;
+      }
+      if let Some(secs) = parse_gtfs_time(&row.arrival_time) {
+        // A trip can serve the same stop twice (loops); keep the first visit.
+        trip.stops.entry(row.stop_id).or_insert(secs);
+      }
+    }
+    self.trips = kept;
+    self.build_index();
+    Ok(())
+  }
+
+  /// How many (route, stop) pairs `is_scored_bus_stop` accepts.
+  pub fn scored_bus_stop_count(&self) -> usize {
+    self.arterial_stops.difference(&self.terminals).count()
+  }
+
+  /// Whether a bus arrival at `stop_id` is worth scoring: on a Chicago arterial cross street and
+  /// not a terminal (arrivals there are layovers, which read confusingly early).
+  pub fn is_scored_bus_stop(&self, route_id: &str, stop_id: &str) -> bool {
+    let key = (route_id.to_string(), stop_id.to_string());
+    self.arterial_stops.contains(&key) && !self.terminals.contains(&key)
   }
 
   fn build_index(&mut self) {
@@ -366,13 +508,6 @@ impl RailSchedule {
     best.map(|(_, a)| a)
   }
 
-  /// Whether `stop_id` looks like a real timepoint on `route_id` (see `timepoints`).
-  pub fn is_timepoint(&self, route_id: &str, stop_id: &str) -> bool {
-    self
-      .timepoints
-      .contains(&(route_id.to_string(), stop_id.to_string()))
-  }
-
   /// Whether the schedule contains `trip_id`. For feeds whose realtime trip ids match GTFS exactly
   /// (Metra), a trip can be scored directly with `Anchor { trip_id, service_date }`, no matching.
   pub fn knows_trip(&self, trip_id: &str) -> bool {
@@ -439,18 +574,83 @@ mod tests {
     Chicago.with_ymd_and_hms(2026, 12, d, h, m, sec).unwrap()
   }
 
+  /// A bus route running north along Western (2400 W): five stops, the middle three at 1200 N,
+  /// 1500 N and 1600 N, so only the stops at 1200 and 1600 sit on arterial cross streets, and the
+  /// first and last stops are the trips' terminals. Two trips, in the same direction.
+  fn western_bus_zip() -> Vec<u8> {
+    use std::io::Write;
+    let stop_rows: String = [("a", 1000.0), ("b", 1200.0), ("c", 1500.0), ("d", 1600.0), ("e", 1900.0)]
+      .iter()
+      .map(|(id, north)| {
+        let (lat, lon) = super::super::grid::point_at(2400.0, *north);
+        format!("{id},{lat},{lon}\n")
+      })
+      .collect();
+    let times = |trip: &str, start_min: u32| -> String {
+      ["a", "b", "c", "d", "e"]
+        .iter()
+        .enumerate()
+        .map(|(i, stop)| {
+          let m = start_min + 3 * u32::try_from(i).unwrap();
+          format!("{trip},08:{m:02}:00,08:{m:02}:00,{stop},{}\n", i + 1)
+        })
+        .collect()
+    };
+    let files = [
+      ("routes.txt", "route_id,route_type\n49,3\n".to_string()),
+      (
+        "calendar.txt",
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+         wk,1,1,1,1,1,1,1,20260101,20271231\n"
+          .to_string(),
+      ),
+      (
+        "trips.txt",
+        "route_id,service_id,trip_id,direction_id\n49,wk,T1,0\n49,wk,T2,0\n".to_string(),
+      ),
+      ("stops.txt", format!("stop_id,stop_lat,stop_lon\n{stop_rows}")),
+      (
+        "stop_times.txt",
+        format!(
+          "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n{}{}",
+          times("T1", 0),
+          times("T2", 20)
+        ),
+      ),
+    ];
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+      let mut zip = zip::ZipWriter::new(&mut buf);
+      for (name, body) in files {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+      }
+      zip.finish().unwrap();
+    }
+    buf.into_inner()
+  }
+
   #[test]
-  fn timepoints_are_stops_scheduled_on_whole_minutes_for_many_trips() {
-    let counts = HashMap::from([
-      (("22".to_string(), "tp".to_string()), (100, 70)),
-      (("22".to_string(), "interpolated".to_string()), (100, 3)),
-      (("22".to_string(), "rare".to_string()), (5, 5)),
-    ]);
-    let tps = timepoints_from(&counts);
-    assert!(tps.contains(&("22".to_string(), "tp".to_string())));
-    assert!(!tps.contains(&("22".to_string(), "interpolated".to_string())));
-    // Too few trips to say.
-    assert!(!tps.contains(&("22".to_string(), "rare".to_string())));
+  fn bus_schedule_keeps_only_arterial_non_terminal_stops() {
+    let s = RailSchedule::from_zip_with(
+      std::io::Cursor::new(western_bus_zip()),
+      GTFS_ROUTE_TYPE_BUS,
+      None,
+    )
+    .unwrap();
+    assert!(s.is_scored_bus_stop("49", "b"));
+    assert!(s.is_scored_bus_stop("49", "d"));
+    // Off the arterial lines, and the terminals.
+    for stop in ["a", "c", "e"] {
+      assert!(!s.is_scored_bus_stop("49", stop), "{stop}");
+    }
+    assert_eq!(s.scored_bus_stop_count(), 2);
+    // Trips are still known (so rail and bus can be told apart), and only scored stops keep a time.
+    assert!(s.knows_trip("T1"));
+    let anchor = Anchor { trip_id: "T1".into(), service_date: NaiveDate::from_ymd_opt(2026, 12, 14).unwrap() };
+    assert_eq!(s.scheduled_at(&anchor, "b").unwrap(), at(14, 8, 3, 0));
+    assert!(s.scheduled_at(&anchor, "c").is_none());
+    assert!(s.is_last_stop(&anchor, "e"));
   }
 
   #[test]

@@ -69,9 +69,8 @@ impl EventHandler for Handler {
       .get::<CTAShared>()
       .expect("no shared data")
       .clone();
-    tokio::spawn(metrics::collector::run_cta_rail(shared.clone()));
+    tokio::spawn(metrics::cta_rt::run(shared.db.clone()));
     tokio::spawn(metrics::metra::run(shared.db.clone()));
-    tokio::spawn(metrics::bus::run(shared.clone()));
     tokio::spawn(metrics::pace::run(shared.db.clone()));
     tokio::spawn(metrics::daily::run(shared, ctx.http.clone()));
   }
