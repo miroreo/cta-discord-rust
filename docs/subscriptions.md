@@ -42,13 +42,19 @@ report subscription to all four agencies (to the channel the report used before:
 `otp_guilds.channel_id`, else `guilds.alert_channel`), and drops `otp_guilds`.
 Before this change, one shared channel and one on/off switch covered all agencies and alerts together.
 
+Daily reports are **opt-in**. `20261227020000_report_channels_opt_in.sql` runs right after and empties
+`otp_report_channels`, so servers upgrading from before the reports existed are not enrolled
+automatically; they choose in `/subscribe`. Service alerts are unaffected.
+
 ## Daily report posting
 
 `src/metrics/daily.rs` posts once a day after `OTP_POST_HOUR` (default 06:00 Chicago) for the previous service day.
 
-1. It builds one embed per agency that has data for the day.
-2. `plan_posts` groups subscriptions by `(guild, channel)` and picks, for each channel, only the embeds
-   of the agencies subscribed there. A channel subscribed to several agencies gets a single message with several embeds.
+1. It builds one report per agency that has data for the day: an image (see
+   [on-time-performance.md](on-time-performance.md#report-image-srcmetricsimagers)), or a text embed if
+   the image can't be drawn.
+2. `plan_posts` groups subscriptions by `(guild, channel)` and picks, for each channel, only the reports
+   of the agencies subscribed there. A channel subscribed to several agencies gets a single message with several images.
 3. Agencies with no data that day are skipped. A channel whose agencies all have no data gets nothing.
 
 The day is claimed in `kv_store` before sending, so a restart or overlapping tasks can't post it twice.
