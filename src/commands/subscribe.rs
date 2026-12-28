@@ -9,7 +9,7 @@ use serenity::all::{
   ButtonStyle, ChannelId, ChannelType, CommandInteraction, ComponentInteraction,
   ComponentInteractionDataKind, Context, CreateActionRow, CreateButton, CreateInteractionResponse,
   CreateInteractionResponseMessage, CreateSelectMenu, CreateSelectMenuKind,
-  CreateSelectMenuOption, GuildId, InteractionContext, Member, Permissions,
+  CreateSelectMenuOption, GuildId, InteractionContext, Member, Permissions, UserId,
 };
 use serenity::builder::CreateCommand;
 use sqlx::{Pool, Postgres};
@@ -179,6 +179,23 @@ fn can_manage(member: Option<&Member>) -> bool {
     .is_some_and(|p| p.contains(Permissions::MANAGE_GUILD) || p.contains(Permissions::ADMINISTRATOR))
 }
 
+/// Whether `user` owns the bot's Discord application. The owner may manage any server's
+/// subscriptions with `/subscribe` without having Manage Server there.
+async fn is_bot_owner(ctx: &Context, user: UserId) -> bool {
+  match ctx.http.get_current_application_info().await {
+    Ok(info) => info.owner.is_some_and(|owner| owner.id == user),
+    Err(e) => {
+      println!("Couldn't get current application info: {e}");
+      false
+    }
+  }
+}
+
+/// Manage Server or Administrator in this server, or being the bot owner.
+async fn may_manage(ctx: &Context, member: Option<&Member>, user: UserId) -> bool {
+  can_manage(member) || is_bot_owner(ctx, user).await
+}
+
 fn describe(state: &State, selected: Target, note: Option<&str>) -> String {
   let mut out = String::from("**CTA bot subscriptions**\n");
   for target in Target::all() {
@@ -253,7 +270,7 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> CreateInteracti
       .content("Run this in the server you want to set up.")
       .ephemeral(true);
   };
-  if !can_manage(command.member.as_deref()) {
+  if !may_manage(ctx, command.member.as_deref(), command.user.id).await {
     return CreateInteractionResponseMessage::new()
       .content("You need the Manage Server permission to change this.")
       .ephemeral(true);
@@ -292,7 +309,7 @@ pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInterac
       return reply(&State::default(), selected, Some("Couldn't load settings right now."));
     }
   };
-  if !can_manage(c.member.as_ref()) {
+  if !may_manage(ctx, c.member.as_ref(), c.user.id).await {
     return reply(&state, selected, Some("You need the Manage Server permission to change this."));
   }
 
@@ -366,7 +383,6 @@ async fn set_channel(
 pub fn register() -> CreateCommand {
   CreateCommand::new("subscribe")
     .description("Choose where this server gets CTA service alerts and each agency's daily on-time report.")
-    .default_member_permissions(Permissions::MANAGE_GUILD)
     .contexts(vec![InteractionContext::Guild])
 }
 
