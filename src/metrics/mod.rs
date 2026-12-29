@@ -12,7 +12,7 @@ pub mod pace;
 pub mod report;
 pub mod schedule;
 
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, Duration, NaiveDate};
 use chrono_tz::Tz;
 use sqlx::{Executor, Postgres};
 
@@ -20,6 +20,15 @@ use sqlx::{Executor, Postgres};
 pub const EARLY_THRESHOLD_SECS: i32 = -60;
 /// Arrivals later than this count as late. Metra's own standard is 5:59; we use 5 min for CTA/Pace.
 pub const LATE_THRESHOLD_SECS: i32 = 5 * 60;
+
+/// The local hour at which one service day is over and the next begins. CTA's last trips are
+/// scheduled to about 1:30 AM; this leaves room for late running.
+pub const SERVICE_DAY_END_HOUR: u32 = 3;
+
+/// The service day in progress at `now`.
+pub fn service_date(now: DateTime<Tz>) -> NaiveDate {
+  (now.naive_local() - Duration::hours(i64::from(SERVICE_DAY_END_HOUR))).date()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Agency {
@@ -136,6 +145,15 @@ mod tests {
     assert!(is_on_time(Agency::Metra, 359));
     assert!(!is_on_time(Agency::Metra, 360));
     assert!(!is_on_time(Agency::CtaRail, 359));
+  }
+
+  #[test]
+  fn service_day_rolls_over_at_3am() {
+    let at = |h, m| Chicago.with_ymd_and_hms(2026, 12, 12, h, m, 0).unwrap();
+    let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    assert_eq!(service_date(at(0, 0)), day(11));
+    assert_eq!(service_date(at(2, 59)), day(11));
+    assert_eq!(service_date(at(3, 0)), day(12));
   }
 
   #[test]

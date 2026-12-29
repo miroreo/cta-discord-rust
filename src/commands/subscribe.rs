@@ -3,7 +3,7 @@
 //! feed at a time (picked in the first menu and carried in the other components' custom ids), every
 //! change is saved straight away, and the panel is always redrawn from the database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serenity::all::{
   ButtonStyle, ChannelId, ChannelType, CommandInteraction, ComponentInteraction,
@@ -20,6 +20,7 @@ use crate::CTAShared;
 const TARGET_MENU: &str = "subscribe:target";
 const CHANNEL_MENU: &str = "subscribe:channel:";
 const OFF_BUTTON: &str = "subscribe:off:";
+const PARTIAL_BUTTON: &str = "subscribe:partial:";
 
 /// One thing a server can subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,7 +61,7 @@ impl Target {
   fn blurb(self) -> &'static str {
     match self {
       Target::Alerts => "CTA alerts as they are published",
-      Target::Report(_) => "Yesterday's on-time performance, posted each morning",
+      Target::Report(_) => "Yesterday's on-time performance, posted at 3 AM",
     }
   }
 }
@@ -70,6 +71,8 @@ impl Target {
 struct State {
   alerts: Option<i64>,
   reports: HashMap<Agency, i64>,
+  /// Agencies whose subscription also gets partial reports.
+  partials: HashSet<Agency>,
 }
 
 impl State {
@@ -90,17 +93,21 @@ async fn load_state(db: &Pool<Postgres>, guild: GuildId) -> Result<State, sqlx::
   .fetch_optional(db)
   .await?
   .flatten();
-  let rows = sqlx::query_as::<_, (String, i64)>(
-    "SELECT agency, channel_id FROM otp_report_channels WHERE guild_id = $1;",
+  let rows = sqlx::query_as::<_, (String, i64, bool)>(
+    "SELECT agency, channel_id, partial FROM otp_report_channels WHERE guild_id = $1;",
   )
   .bind(guild)
   .fetch_all(db)
   .await?;
-  let reports = rows
-    .into_iter()
-    .filter_map(|(agency, channel)| Agency::parse(&agency).map(|a| (a, channel)))
-    .collect();
-  Ok(State { alerts, reports })
+  let mut state = State { alerts, ..State::default() };
+  for (agency, channel, partial) in rows {
+    let Some(agency) = Agency::parse(&agency) else { continue };
+    state.reports.insert(agency, channel);
+    if partial {
+      state.partials.insert(agency);
+    }
+  }
+  Ok(state)
 }
 
 /// Posts `target` to `channel`, registering the server if it's new.
@@ -173,6 +180,17 @@ async fn turn_off(db: &Pool<Postgres>, guild: GuildId, target: Target) -> Result
   Ok(())
 }
 
+/// Ticks or unticks partial reports for an agency. `false` if the server isn't subscribed to it,
+/// which happens when an old panel is used after the report was turned off.
+async fn toggle_partial(db: &Pool<Postgres>, guild: GuildId, agency: Agency) -> Result<bool, sqlx::Error> {
+  let result = sqlx::query("UPDATE otp_report_channels SET partial = NOT partial WHERE guild_id = $1 AND agency = $2;")
+    .bind(guild.get() as i64)
+    .bind(agency.as_str())
+    .execute(db)
+    .await?;
+  Ok(result.rows_affected() == 1)
+}
+
 fn can_manage(member: Option<&Member>) -> bool {
   member
     .and_then(|m| m.permissions)
@@ -202,12 +220,21 @@ fn describe(state: &State, selected: Target, note: Option<&str>) -> String {
     let place = state
       .channel(target)
       .map_or_else(|| "off".to_string(), |c| format!("<#{c}>"));
-    out.push_str(&format!("{}: {place}\n", target.label()));
+    let partial = match target {
+      Target::Report(a) if state.partials.contains(&a) => " + partial reports",
+      _ => "",
+    };
+    out.push_str(&format!("{}: {place}{partial}\n", target.label()));
   }
   out.push_str(&format!(
     "\nEditing **{}**. Pick a channel below to turn it on or move it. Changes save as soon as you make them.",
     selected.label()
   ));
+  if matches!(selected, Target::Report(_)) {
+    out.push_str(
+      "\nPartial reports cover the service day so far, and are posted silently at 8 AM, noon and 6 PM.",
+    );
+  }
   if let Some(note) = note {
     out.push_str("\n\n");
     out.push_str(note);
@@ -247,10 +274,22 @@ fn components(state: &State, selected: Target) -> Vec<CreateActionRow> {
     .label(format!("Turn off {}", selected.label().to_lowercase()))
     .style(ButtonStyle::Danger)
     .disabled(current.is_none());
+  let mut buttons = Vec::new();
+  // Discord messages have no checkbox component, so this is a button drawn as one.
+  if let Target::Report(agency) = selected {
+    let mark = if state.partials.contains(&agency) { "☑" } else { "☐" };
+    buttons.push(
+      CreateButton::new(format!("{PARTIAL_BUTTON}{}", selected.key()))
+        .label(format!("{mark} Partial reports"))
+        .style(ButtonStyle::Secondary)
+        .disabled(current.is_none()),
+    );
+  }
+  buttons.push(off);
   vec![
     CreateActionRow::SelectMenu(target_menu),
     CreateActionRow::SelectMenu(channel_menu),
-    CreateActionRow::Buttons(vec![off]),
+    CreateActionRow::Buttons(buttons),
   ]
 }
 
@@ -286,16 +325,17 @@ pub async fn run(ctx: &Context, command: &CommandInteraction) -> CreateInteracti
   }
 }
 
-/// Handles the panel's menus and button. Always redraws the panel from what is now saved.
+/// Handles the panel's menus and buttons. Always redraws the panel from what is now saved.
 pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInteractionResponse {
   let reply = |state: &State, target: Target, note: Option<&str>| {
     CreateInteractionResponse::UpdateMessage(panel(state, target, note))
   };
   let id = c.data.custom_id.as_str();
-  // The feed being edited rides in the custom id of the channel menu and the button.
+  // The feed being edited rides in the custom id of the channel menu and the buttons.
   let mut selected = id
     .strip_prefix(CHANNEL_MENU)
     .or_else(|| id.strip_prefix(OFF_BUTTON))
+    .or_else(|| id.strip_prefix(PARTIAL_BUTTON))
     .and_then(Target::parse)
     .unwrap_or(Target::Alerts);
   let Some(guild) = c.guild_id else {
@@ -334,6 +374,13 @@ pub async fn component(ctx: &Context, c: &ComponentInteraction) -> CreateInterac
         .map(|()| Some("Turned off."))
         .map_err(|e| e.to_string())
     }
+    ComponentInteractionDataKind::Button if id.starts_with(PARTIAL_BUTTON) => match selected {
+      Target::Report(agency) => toggle_partial(&db, guild, agency)
+        .await
+        .map(|saved| Some(if saved { "Saved." } else { "Pick a channel for this report first." }))
+        .map_err(|e| e.to_string()),
+      Target::Alerts => Ok(None),
+    },
     _ => Ok(None),
   };
   let note = match outcome {
@@ -407,6 +454,15 @@ mod tests {
     assert!(text.contains("Metra daily report: <#7>"));
     assert!(text.contains("CTA Rail daily report: off"));
     assert!(text.ends_with("Saved."));
+  }
+
+  #[test]
+  fn marks_feeds_with_partial_reports() {
+    let mut state = State::default();
+    state.reports.insert(Agency::Metra, 7);
+    state.partials.insert(Agency::Metra);
+    let text = describe(&state, Target::Alerts, None);
+    assert!(text.contains("Metra daily report: <#7> + partial reports"));
   }
 
   #[test]

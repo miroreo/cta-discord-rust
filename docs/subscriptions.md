@@ -5,7 +5,7 @@ A server chooses, for each feed, which channel it is posted in. There are five f
 | Feed | Key | What it posts |
 | --- | --- | --- |
 | Service alerts | `alerts` | CTA alerts as they are published |
-| CTA Rail daily report | `cta_rail` | Yesterday's on-time performance |
+| CTA Rail daily report | `cta_rail` | Yesterday's on-time performance, plus optional partial reports |
 | CTA Bus daily report | `cta_bus` | same |
 | Metra daily report | `metra` | same |
 
@@ -22,12 +22,16 @@ others get a refusal. It opens a private (ephemeral) panel:
 1. **What to set up** menu: picks the feed being edited.
 2. **Channel** menu: picks the channel for that feed. Choosing one turns the feed on, or moves it.
    The bot posts a short note in the channel first; if it can't, the channel is rejected and nothing is saved.
-3. **Turn off** button: turns the selected feed off.
+3. **☐ / ☑ Partial reports** button (report feeds only, once a channel is set): opts that agency into
+   partial reports. Toggling it posts nothing to the channel. It is a button because Discord messages
+   have no checkbox component.
+4. **Turn off** button: turns the selected feed off (and forgets its partial setting).
 
 The summary at the top lists all five feeds with their channel, or "off". Every change saves
 immediately and the panel is redrawn from the database, so no state is kept between interactions.
 The selected feed is carried in the custom id of the channel menu and the button
-(`subscribe:channel:<key>`, `subscribe:off:<key>`). A panel left open from before a bot update
+(`subscribe:channel:<key>`, `subscribe:partial:<key>`,
+`subscribe:off:<key>`). A panel left open from before a bot update
 uses old ids and does nothing; run `/subscribe` again.
 
 Code: `src/commands/subscribe.rs`.
@@ -36,7 +40,7 @@ Code: `src/commands/subscribe.rs`.
 
 - **Alerts** use the existing `guilds` columns: `alert_channel` is the channel and `has_alerts` is on/off.
   Turning alerts off keeps the channel but sets `has_alerts = false`.
-- **Reports** use `otp_report_channels (guild_id, agency, channel_id)`, primary key `(guild_id, agency)`.
+- **Reports** use `otp_report_channels (guild_id, agency, channel_id, partial)`, primary key `(guild_id, agency)`.
   A row means "post this agency's report to this channel"; no row means off. Turning a report off deletes the row.
 - A server that only subscribes to reports still gets a `guilds` row (required by the foreign key),
   with `has_alerts = false`, so it receives no alerts.
@@ -52,7 +56,15 @@ automatically; they choose in `/subscribe`. Service alerts are unaffected.
 
 ## Daily report posting
 
-`src/metrics/daily.rs` posts once a day after `OTP_POST_HOUR` (default 06:00 Chicago) for the previous service day.
+`src/metrics/daily.rs` posts once a day after `OTP_POST_HOUR` (default 03:00 Chicago) for the previous service day.
+A service day ends at 3 AM, so runs after midnight count with the night they started. `/ontime`'s
+"today" and "yesterday" roll over at the same time. A few of Metra's latest trains are scheduled
+until just after 3 AM, so their last stops can miss the post.
+
+Subscriptions with `partial` set also get a report at 8 AM, noon and 6 PM Chicago time, covering
+the service day so far. These are sent with Discord's
+`SUPPRESS_NOTIFICATIONS` flag. Each is only sent during its own hour (claimed in `kv_store` as
+`otp_last_partial`), so a slot missed while the bot was down is skipped.
 
 1. It builds one report per agency that has data for the day: an image (see
    [on-time-performance.md](on-time-performance.md#report-image-srcmetricsimagers)), or a text embed if

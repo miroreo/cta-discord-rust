@@ -41,7 +41,7 @@ They run automatically at startup and have no down migrations.
 2. **Regenerate `Cargo.nix`** (`crate2nix generate`). It is stale: `prost` is missing, so `nix build`
    fails until it is regenerated.
 3. **Environment.** New: `CTA_GTFS_KEY` (without it CTA collection stays off), `METRA_GTFS_TOKEN`.
-   Optional: `OTP_POST_HOUR` (default 6, Chicago time). Existing and still required: `DISCORD_TOKEN`,
+   Optional: `OTP_POST_HOUR` (default 3, Chicago time). Existing and still required: `DISCORD_TOKEN`,
    `DATABASE_URL`, `CTA_BUS_API_KEY`, `CTA_RAIL_API_KEY`. Do not set `PACE_OTP_ENABLED`.
 4. **Assets.** `ASSETS_DIR` must contain `ttf/Helvetica.ttf`, `Helvetica-Bold.ttf` and
    `Helvetica-Light.ttf`; the report images fail to render without them (the bot falls back to text).
