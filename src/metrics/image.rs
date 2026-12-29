@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use svg::node::element::{Rectangle, Text};
+use svg::node::element::{ClipPath, Rectangle, Text};
 use svg::Document;
 
 use super::report::{format_delay, route_display_name, RouteSummary, MIN_OBSERVATIONS_TO_RANK};
@@ -12,8 +12,6 @@ use super::Agency;
 use crate::arrivaldisplay::render_doc;
 
 const WIDTH: u32 = 1000;
-/// Length of a full (100%) bar. The rest of the width holds the numbers.
-const BAR_MAX: f32 = 770.0;
 const ROW_HEIGHT: f32 = 64.0;
 const ROW_PITCH: f32 = 70.0;
 const HEADER_HEIGHT: f32 = 100.0;
@@ -35,6 +33,7 @@ const SECTION_SIZE: usize = 5;
 /// (background, text) for a route, or `None` when the route has no brand color.
 fn route_colors(agency: Agency, route_id: &str) -> Option<(&'static str, &'static str)> {
   match (agency, route_id) {
+    // CTA rail text follows the arrival display (and CTA): white on every line but Yellow.
     (Agency::CtaRail, "Red") => Some(("#c60c30", WHITE)),
     (Agency::CtaRail, "Blue") => Some(("#00a1de", WHITE)),
     (Agency::CtaRail, "Brn") => Some(("#62361b", WHITE)),
@@ -78,6 +77,33 @@ fn gtfs_color(hex: Option<&str>) -> Option<String> {
     .then(|| format!("#{}", hex.to_lowercase()))
 }
 
+/// The lowest contrast allowed between text and what is behind it: WCAG AA for large text. All
+/// row text is large (32px, or bold 19px). CTA's white on Blue and Pink is just under it and is kept.
+const MIN_CONTRAST: f64 = 3.0;
+
+/// WCAG contrast ratio of two `#rrggbb` colors, from 1 to 21.
+fn contrast(a: &str, b: &str) -> f64 {
+  let luminance = |color: &str| {
+    let channel = |i: usize| {
+      let c = f64::from(u8::from_str_radix(&color[i..i + 2], 16).unwrap_or(0)) / 255.0;
+      if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+  };
+  let (a, b) = (luminance(a), luminance(b));
+  (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `preferred` if it can be read on `background`, otherwise whichever of white and black is
+/// easier to read there.
+fn readable_on(background: &str, preferred: String) -> String {
+  if contrast(&preferred, background) >= MIN_CONTRAST {
+    return preferred;
+  }
+  let better = if contrast(WHITE, background) >= contrast(BLACK, background) { WHITE } else { BLACK };
+  better.to_string()
+}
+
 /// Dark bars vanish against the dark track, so they get an outline.
 fn is_dark(color: &str) -> bool {
   let channel = |i: usize| f64::from(u8::from_str_radix(&color[i..i + 2], 16).unwrap_or(0));
@@ -107,10 +133,12 @@ impl ImageRow {
       Some((c, t)) => (c.to_string(), t.to_string()),
       None => {
         let info = names.get(&r.route_id);
-        (
-          gtfs_color(info.and_then(|i| i.color.as_deref())).unwrap_or_else(|| NEUTRAL.to_string()),
-          gtfs_color(info.and_then(|i| i.text_color.as_deref())).unwrap_or_else(|| WHITE.to_string()),
-        )
+        let color =
+          gtfs_color(info.and_then(|i| i.color.as_deref())).unwrap_or_else(|| NEUTRAL.to_string());
+        let text_color =
+          gtfs_color(info.and_then(|i| i.text_color.as_deref())).unwrap_or_else(|| WHITE.to_string());
+        let text_color = readable_on(&color, text_color);
+        (color, text_color)
       }
     };
     ImageRow {
@@ -186,9 +214,32 @@ fn rect(x: f32, y: f32, w: f32, h: f32, fill: &str) -> Rectangle {
   Rectangle::new().set("x", x).set("y", y).set("width", w).set("height", h).set("fill", fill)
 }
 
+/// The text colors for one side of the bar's edge.
+struct TextLayer<'a> {
+  side: &'static str,
+  x: f32,
+  width: f32,
+  background: &'a str,
+  /// The route name and percentage.
+  main: &'a str,
+  /// The average delay.
+  detail: &'a str,
+}
+
+/// The bar can end partway through any of a row's text, so it is all drawn twice, each copy
+/// clipped to one side of that edge: the route's text color on the bar, light colors on the track.
+fn text_layers(row: &ImageRow, bar: f32) -> [TextLayer<'_>; 2] {
+  let on_bar = row.text_color.as_str();
+  [
+    TextLayer { side: "bar", x: 0.0, width: bar, background: &row.color, main: on_bar, detail: on_bar },
+    TextLayer { side: "track", x: bar, width: WIDTH as f32 - bar, background: TRACK, main: WHITE, detail: GRAY },
+  ]
+}
+
 fn add_row(doc: Document, y: f32, row: &ImageRow) -> Document {
   let right = WIDTH as f32 - 25.0;
-  let bar = BAR_MAX * row.pct.clamp(0.0, 100.0) as f32 / 100.0;
+  // A 100% bar fills the whole row, running under the numbers.
+  let bar = WIDTH as f32 * row.pct.clamp(0.0, 100.0) as f32 / 100.0;
   let fill = if is_dark(&row.color) {
     rect(1.0, y + 1.0, (bar - 2.0).max(0.0), ROW_HEIGHT - 2.0, &row.color)
       .set("stroke", OUTLINE)
@@ -196,12 +247,19 @@ fn add_row(doc: Document, y: f32, row: &ImageRow) -> Document {
   } else {
     rect(0.0, y, bar, ROW_HEIGHT, &row.color)
   };
+  let pct = format!("{:.0}%", row.pct);
+  let avg = format!("avg {}", row.avg);
+  let mut doc = doc.add(rect(0.0, y, WIDTH as f32, ROW_HEIGHT, TRACK)).add(fill);
+  for layer in text_layers(row, bar) {
+    let id = format!("{}-{y}", layer.side);
+    let clip = format!("url(#{id})");
+    doc = doc
+      .add(ClipPath::new().set("id", id).add(rect(layer.x, y, layer.width, ROW_HEIGHT, WHITE)))
+      .add(text(25.0, y + 42.0, 32, &row.label, layer.main, true, false).set("clip-path", clip.clone()))
+      .add(text(right, y + 32.0, 32, &pct, layer.main, true, true).set("clip-path", clip.clone()))
+      .add(text(right, y + 54.0, 19, &avg, layer.detail, true, true).set("clip-path", clip));
+  }
   doc
-    .add(rect(0.0, y, WIDTH as f32, ROW_HEIGHT, TRACK))
-    .add(fill)
-    .add(text(25.0, y + 42.0, 32, &row.label, &row.text_color, true, false))
-    .add(text(right, y + 32.0, 32, &format!("{:.0}%", row.pct), WHITE, true, true))
-    .add(text(right, y + 54.0, 18, &format!("avg {}", row.avg), GRAY, false, true))
 }
 
 fn section_height(rows: &[ImageRow]) -> f32 {
@@ -422,6 +480,55 @@ mod tests {
     assert!(!is_dark("#62361b"));
     assert!(!is_dark("#522398"));
     assert!(!is_dark("#565a5c"));
+  }
+
+  #[test]
+  fn row_text_is_readable_on_every_line_at_every_bar_length() {
+    let mut routes: Vec<(Agency, &str)> = ["Red", "Blue", "Brn", "G", "Org", "P", "Pink", "Y"]
+      .map(|r| (Agency::CtaRail, r))
+      .into();
+    routes.extend(
+      ["BNSF", "HC", "ME", "MD-N", "MD-W", "NCS", "RI", "SWS", "UP-N", "UP-NW", "UP-W"]
+        .map(|r| (Agency::Metra, r)),
+    );
+    // Bus colors come from the feed, including pairs nobody could read; Pace has none.
+    routes.extend([(Agency::CtaBus, "light"), (Agency::CtaBus, "dark"), (Agency::Pace, "208")]);
+    let names = infos(&[
+      ("light", "White on yellow", Some("ffff00"), Some("ffffff")),
+      ("dark", "Black on navy", Some("000040"), Some("000000")),
+    ]);
+
+    for (agency, route_id) in routes {
+      if agency == Agency::CtaRail {
+        let cta_text = if route_id == "Y" { BLACK } else { WHITE };
+        assert_eq!(ImageRow::new(agency, &row(route_id, 1, 1), &names).text_color, cta_text, "{route_id}");
+      }
+      for on_time in 0..=100 {
+        let image_row = ImageRow::new(agency, &row(route_id, 100, on_time), &names);
+        let bar = WIDTH as f32 * on_time as f32 / 100.0;
+        let layers = text_layers(&image_row, bar);
+        // The two layers cover the whole row and meet at the end of the bar.
+        assert_eq!((layers[0].x, layers[0].width, layers[1].x), (0.0, bar, bar));
+        assert_eq!(layers[1].x + layers[1].width, WIDTH as f32);
+        for layer in &layers {
+          for color in [layer.main, layer.detail] {
+            let ratio = contrast(color, layer.background);
+            // CTA's own white-on-Blue and white-on-Pink, allowed just under the usual minimum.
+            let cta_white = agency == Agency::CtaRail
+              && ["Blue", "Pink"].contains(&route_id)
+              && layer.side == "bar"
+              && color == WHITE;
+            let minimum = if cta_white { 2.7 } else { MIN_CONTRAST };
+            assert!(
+              ratio >= minimum,
+              "{route_id} at {on_time}%: {color} on {} ({}) is only {ratio:.2}:1",
+              layer.background,
+              layer.side,
+            );
+          }
+        }
+      }
+    }
   }
 
   #[test]
