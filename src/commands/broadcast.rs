@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env::VarError;
 use std::str::FromStr;
 
@@ -27,7 +28,7 @@ pub async fn run<'a>(
             let (success, fail) = broadcast(ctx, val).await;
             CreateInteractionResponseMessage::new()
               .content(format!(
-                "Successfully broadcasted message to {success} guilds ({fail} failures)"
+                "Successfully broadcasted message to {success} channels ({fail} failures)"
               ))
               .ephemeral(true)
           } else {
@@ -62,33 +63,33 @@ async fn broadcast(ctx: &Context, message: &str) -> (i32, i32) {
   let data = ctx.data.read().await;
   let data = data.get::<CTAShared>().expect("no shared data");
 
+  // Every alert channel, CTA or Metra; one that gets both is only messaged once.
+  let mut channels = BTreeSet::new();
   match db::get_subscribed_guilds(&data.db).await {
-    Ok(guilds) => {
-      for guild in guilds {
-        match ChannelId::new(guild.alert_channel.unwrap_or_default() as u64)
-          .say(&ctx.http, message)
-          .await
-        {
-          Ok(_) => {
-            success += 1;
-          }
-          Err(why) => {
-            fail += 1;
-            println!("Failed to broadcast to guild {}: {why}", guild.guild_id);
-          }
-        }
+    Ok(guilds) => channels.extend(guilds.iter().filter_map(|g| g.alert_channel)),
+    Err(why) => println!("Error reading subscribed guilds from database: {why}"),
+  }
+  match db::get_metra_alert_channels(&data.db).await {
+    Ok(metra) => channels.extend(metra),
+    Err(why) => println!("Error reading Metra alert channels from database: {why}"),
+  }
+  for channel in channels {
+    match ChannelId::new(channel as u64).say(&ctx.http, message).await {
+      Ok(_) => {
+        success += 1;
+      }
+      Err(why) => {
+        fail += 1;
+        println!("Failed to broadcast to channel {channel}: {why}");
       }
     }
-    Err(why) => {
-      println!("Error reading subscribed guilds from database: {why}");
-    }
-  };
+  }
   (success, fail)
 }
 
 pub fn register() -> CreateCommand {
   CreateCommand::new("broadcast")
-    .description("(Admin Command) Broadcast a message to all servers that subscribe to alerts.")
+    .description("(Admin Command) Broadcast a message to every CTA and Metra alert channel.")
     .add_option(
       CreateCommandOption::new(
         serenity::all::CommandOptionType::String,

@@ -13,6 +13,8 @@ use crate::{
     alerts::{Alert, AlertsOptions},
   },
   db::{self, DBAlert},
+  metra::{self, alerts::MetraAlert},
+  util::truncate,
   CTAShared, CTASharedData,
 };
 
@@ -27,6 +29,65 @@ pub async fn watch(ctx: Context) {
     ticker.tick().await;
     check(ctx.clone()).await;
   }
+}
+
+/// Metra's counterpart to [`watch`], on its own task so that neither feed can hold up the other.
+/// Disabled (with a log line) if `METRA_GTFS_TOKEN` is not set.
+pub async fn watch_metra(ctx: Context) {
+  static INTERVAL_SECS: u64 = 60;
+  let Ok(token) = std::env::var("METRA_GTFS_TOKEN") else {
+    println!("METRA_GTFS_TOKEN not set, Metra alerts disabled.");
+    return;
+  };
+  println!("Metra alert watcher task spawned. Polling every {INTERVAL_SECS} seconds.");
+  let mut ticker = interval(Duration::from_secs(INTERVAL_SECS));
+  ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+  loop {
+    ticker.tick().await;
+    match metra::alerts::get_alerts(&token).await {
+      Ok(alerts) => {
+        for alert in &alerts {
+          if let Err(e) = trigger_metra(&ctx, alert).await {
+            println!("Error publishing Metra alert {}: {e}", alert.id);
+          }
+        }
+      }
+      Err(e) => println!("Error getting Metra alerts: {e}"),
+    }
+  }
+}
+
+/// Posts `alert` to every Metra alert channel, unless it has been handled before. It is claimed
+/// even when nobody is subscribed, so a new subscriber isn't sent the backlog.
+async fn trigger_metra(ctx: &Context, alert: &MetraAlert) -> Result<(), PublishError> {
+  let data = shared(ctx).await;
+  let channels = db::get_metra_alert_channels(&data.db).await?;
+  if !db::claim_metra_alert(&data.db, alert).await? {
+    return Ok(());
+  }
+  println!("New Metra alert: {}", alert.headline);
+  let mut embed = CreateEmbed::new()
+    .author(CreateEmbedAuthor::new("Metra Alerts"))
+    .title(truncate(&alert.headline, 256))
+    .description(truncate(&alert.description, 4096));
+  if let Some(url) = &alert.url {
+    embed = embed.url(url);
+  }
+  if let Some(start) = alert.start.and_then(|s| Timestamp::from_unix_timestamp(s.timestamp()).ok()) {
+    embed = embed.timestamp(start);
+  }
+  let mut publish_count = 0;
+  for channel in channels {
+    match ChannelId::new(channel as u64)
+      .send_message(&ctx.http, CreateMessage::new().add_embed(embed.clone()))
+      .await
+    {
+      Ok(_) => publish_count += 1,
+      Err(e) => println!("Couldn't post Metra alert to channel {channel}: {e}"),
+    }
+  }
+  db::set_metra_alert_published_count(&data.db, &alert.id, publish_count).await?;
+  Ok(())
 }
 
 /// Clone the shared data handle so the TypeMap read lock isn't held across awaits.

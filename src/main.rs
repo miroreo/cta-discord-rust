@@ -3,6 +3,7 @@ mod arrivaldisplay;
 mod commands;
 mod cta;
 mod db;
+mod metra;
 mod metrics;
 mod util;
 mod watcher;
@@ -61,6 +62,7 @@ impl EventHandler for Handler {
     commands::initialize(ctx.clone()).await;
 
     tokio::spawn(watcher::watch(ctx.clone()));
+    tokio::spawn(watcher::watch_metra(ctx.clone()));
 
     let shared = ctx
       .data
