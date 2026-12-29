@@ -1,10 +1,11 @@
 # Subscriptions: alerts and per-agency reports
 
-A server chooses, for each feed, which channel it is posted in. There are five feeds:
+A server chooses, for each feed, which channel it is posted in. There are six feeds:
 
 | Feed | Key | What it posts |
 | --- | --- | --- |
-| Service alerts | `alerts` | CTA alerts as they are published |
+| CTA alerts | `alerts` | CTA rail service alerts as they are published |
+| Metra alerts | `metra_alerts` | Metra service alerts as they are published |
 | CTA Rail daily report | `cta_rail` | Yesterday's on-time performance, plus optional partial reports |
 | CTA Bus daily report | `cta_bus` | same |
 | Metra daily report | `metra` | same |
@@ -27,7 +28,7 @@ others get a refusal. It opens a private (ephemeral) panel:
    have no checkbox component.
 4. **Turn off** button: turns the selected feed off (and forgets its partial setting).
 
-The summary at the top lists all five feeds with their channel, or "off". Every change saves
+The summary at the top lists all six feeds with their channel, or "off". Every change saves
 immediately and the panel is redrawn from the database, so no state is kept between interactions.
 The selected feed is carried in the custom id of the channel menu and the button
 (`subscribe:channel:<key>`, `subscribe:partial:<key>`,
@@ -38,8 +39,9 @@ Code: `src/commands/subscribe.rs`.
 
 ## Storage
 
-- **Alerts** use the existing `guilds` columns: `alert_channel` is the channel and `has_alerts` is on/off.
+- **CTA alerts** use the existing `guilds` columns: `alert_channel` is the channel and `has_alerts` is on/off.
   Turning alerts off keeps the channel but sets `has_alerts = false`.
+- **Metra alerts** use `metra_alert_channels (guild_id, channel_id)`. A row means on; turning them off deletes it.
 - **Reports** use `otp_report_channels (guild_id, agency, channel_id, partial)`, primary key `(guild_id, agency)`.
   A row means "post this agency's report to this channel"; no row means off. Turning a report off deletes the row.
 - A server that only subscribes to reports still gets a `guilds` row (required by the foreign key),
@@ -53,6 +55,20 @@ Before this change, one shared channel and one on/off switch covered all agencie
 Daily reports are **opt-in**. `20261227020000_report_channels_opt_in.sql` runs right after and empties
 `otp_report_channels`, so servers upgrading from before the reports existed are not enrolled
 automatically; they choose in `/subscribe`. Service alerts are unaffected.
+
+## Alert posting
+
+`src/watcher.rs` runs one task per agency, and each alert is posted once, when its ID is first seen.
+Later edits to an alert are not reposted. IDs are recorded even with no subscribers, so a new
+subscription starts with the next alert rather than the backlog. Accessibility alerts are left out.
+
+- CTA: polled every 10 seconds; handled IDs are kept in `current_alerts`.
+- Metra: the GTFS-realtime alerts feed (`src/metra/alerts.rs`), polled every 60 seconds; handled IDs
+  are kept in `metra_alerts`. Needs `METRA_GTFS_TOKEN`, without which Metra alerts are off.
+  Accessibility means GTFS effect 11; Metra tags some elevator notices as other effects, and those
+  are posted.
+
+`/alerts` lists what is active now: CTA by default, or `agency: Metra`.
 
 ## Daily report posting
 

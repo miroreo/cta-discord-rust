@@ -23,6 +23,17 @@ pub fn countdown(mins_until: i32) -> String {
   }
 }
 
+/// Cuts `text` to at most `max` characters (Discord rejects over-long embed fields), marking the
+/// cut with an ellipsis.
+pub fn truncate(text: &str, max: usize) -> String {
+  if text.chars().count() <= max {
+    return text.to_string();
+  }
+  let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+  cut.push('…');
+  cut
+}
+
 /// Deserialize bool from String with custom value mapping
 pub fn bool_from_string<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where

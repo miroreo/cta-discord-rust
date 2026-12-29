@@ -4,6 +4,7 @@ use sqlx::types::Json;
 use sqlx::{Executor, Postgres};
 
 use crate::cta::alerts::{Alert, Service};
+use crate::metra::alerts::MetraAlert;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DBAlert {
@@ -123,6 +124,45 @@ pub async fn set_alert_published_count(
   publish_count: i32,
 ) -> Result<(), sqlx::Error> {
   sqlx::query("UPDATE current_alerts SET published_to = $2 WHERE alert_id = $1;")
+    .bind(alert_id)
+    .bind(publish_count)
+    .execute(db)
+    .await?;
+  Ok(())
+}
+
+/// The channels subscribed to Metra alerts.
+pub async fn get_metra_alert_channels(
+  db: impl Executor<'_, Database = Postgres>,
+) -> Result<Vec<i64>, sqlx::Error> {
+  sqlx::query_scalar("SELECT channel_id FROM metra_alert_channels;")
+    .fetch_all(db)
+    .await
+}
+
+/// Like [`claim_alert`], for a Metra alert.
+pub async fn claim_metra_alert(
+  db: impl Executor<'_, Database = Postgres>,
+  alert: &MetraAlert,
+) -> Result<bool, sqlx::Error> {
+  let result = sqlx::query(
+    "INSERT INTO metra_alerts(alert_id, headline, description) VALUES ($1, $2, $3)
+     ON CONFLICT (alert_id) DO NOTHING;",
+  )
+  .bind(&alert.id)
+  .bind(&alert.headline)
+  .bind(&alert.description)
+  .execute(db)
+  .await?;
+  Ok(result.rows_affected() == 1)
+}
+
+pub async fn set_metra_alert_published_count(
+  db: impl Executor<'_, Database = Postgres>,
+  alert_id: &str,
+  publish_count: i32,
+) -> Result<(), sqlx::Error> {
+  sqlx::query("UPDATE metra_alerts SET published_to = $2 WHERE alert_id = $1;")
     .bind(alert_id)
     .bind(publish_count)
     .execute(db)

@@ -1,20 +1,28 @@
 use chrono::NaiveTime;
 use gtfs_structures::RouteType;
 use serenity::all::{
-  Context, CreateEmbed, CreateInteractionResponseMessage,
+  CommandOptionType, Context, CreateCommandOption, CreateEmbed, CreateInteractionResponseMessage,
+  ResolvedValue,
 };
 use serenity::builder::CreateCommand;
 use serenity::model::application::ResolvedOption;
 
 use crate::cta::alerts::{AlertsError, AlertsOptions};
+use crate::metra::{self, alerts::MetraAlert};
+use crate::util::truncate;
 use crate::{cta, CTAShared};
 
 pub async fn run<'a>(
   ctx: &Context,
   options: &'a [ResolvedOption<'a>],
 ) -> CreateInteractionResponseMessage {
-  let data = ctx.data.read().await;
-  let data = data.get::<CTAShared>().expect("no shared data");
+  if let Some(ResolvedOption {
+    value: ResolvedValue::String("metra"),
+    ..
+  }) = options.first()
+  {
+    return metra_alerts().await;
+  }
 
   let alerts = get_alerts(ctx).await;
   match alerts {
@@ -88,9 +96,56 @@ pub async fn run<'a>(
   }
 }
 
+async fn metra_alerts() -> CreateInteractionResponseMessage {
+  let Ok(token) = std::env::var("METRA_GTFS_TOKEN") else {
+    return CreateInteractionResponseMessage::new()
+      .content("Metra alerts aren't available right now.")
+      .ephemeral(true);
+  };
+  match metra::alerts::get_alerts(&token).await {
+    Ok(alerts) if alerts.is_empty() => {
+      CreateInteractionResponseMessage::new().content("No Current Alerts")
+    }
+    Ok(alerts) => CreateInteractionResponseMessage::new().add_embed(
+      CreateEmbed::new()
+        .title("Active Metra Alerts")
+        .description(list_headlines(&alerts)),
+    ),
+    Err(e) => CreateInteractionResponseMessage::new()
+      .content(format!("Error getting alerts: {e}"))
+      .ephemeral(true),
+  }
+}
+
+/// One linked headline per alert: the full descriptions of a normal day's alerts don't fit in an
+/// embed. Whole lines that don't fit are counted rather than cut.
+fn list_headlines(alerts: &[MetraAlert]) -> String {
+  const LIMIT: usize = 4096;
+  const ROOM_FOR_COUNT: usize = 32;
+  let mut out = String::new();
+  for (i, alert) in alerts.iter().enumerate() {
+    let headline = truncate(&alert.headline, 256);
+    let line = match &alert.url {
+      Some(url) => format!("• [{headline}]({url})\n"),
+      None => format!("• {headline}\n"),
+    };
+    if out.chars().count() + line.chars().count() > LIMIT - ROOM_FOR_COUNT {
+      out.push_str(&format!("…and {} more", alerts.len() - i));
+      break;
+    }
+    out.push_str(&line);
+  }
+  out
+}
+
 pub fn register() -> CreateCommand {
   CreateCommand::new("alerts")
-    .description("Gets current CTA Rail Service Alerts")
+    .description("Gets current service alerts")
+    .add_option(
+      CreateCommandOption::new(CommandOptionType::String, "agency", "Whose alerts (default: CTA Rail)")
+        .add_string_choice("CTA Rail", "cta")
+        .add_string_choice("Metra", "metra"),
+    )
     .add_integration_type(serenity::all::InstallationContext::User)
     .add_integration_type(serenity::all::InstallationContext::Guild)
     .contexts(vec![serenity::all::InteractionContext::Guild, serenity::all::InteractionContext::BotDm, serenity::all::InteractionContext::PrivateChannel])
