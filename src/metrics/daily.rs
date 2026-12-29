@@ -1,4 +1,5 @@
-//! Posts yesterday's on-time performance to subscribed guilds once a day.
+//! Posts on-time performance to subscribed guilds: the previous service day's report at 3 AM,
+//! and, for subscriptions that opted in, silent partial reports of the service day so far at 8 AM, noon and 6 PM.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,17 +7,20 @@ use std::time::Duration;
 use chrono::{DateTime, NaiveDate, Timelike};
 use chrono_tz::{America::Chicago, Tz};
 use serenity::all::{
-  ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, Http,
+  ChannelId, CreateAttachment, CreateEmbed, CreateEmbedFooter, CreateMessage, Http, MessageFlags,
 };
 use sqlx::{Executor, Postgres};
 use tokio::time::{interval, MissedTickBehavior};
 
 use super::report::{full_report, image_report};
-use super::Agency;
+use super::{service_date, Agency, SERVICE_DAY_END_HOUR};
 use crate::CTASharedData;
 
-const DEFAULT_POST_HOUR: u32 = 6;
-const KV_KEY: &str = "otp_last_posted";
+const DEFAULT_POST_HOUR: u32 = SERVICE_DAY_END_HOUR;
+/// Local hours (Chicago) at which partial reports are posted.
+const PARTIAL_HOURS: [u32; 3] = [8, 12, 18];
+const KV_DAILY: &str = "otp_last_posted";
+const KV_PARTIAL: &str = "otp_last_partial";
 
 /// Local hour (Chicago) after which the previous day's report is posted. Override with `OTP_POST_HOUR`.
 fn post_hour() -> u32 {
@@ -27,8 +31,8 @@ fn post_hour() -> u32 {
     .unwrap_or(DEFAULT_POST_HOUR)
 }
 
-/// The service date to report on, if a post is due: it's past the post hour and that day hasn't
-/// been posted yet. If the bot was down all day, the missed day is skipped rather than backfilled.
+/// The service date to report on, if a post is due: it's past the post hour and the service day
+/// before this calendar day hasn't been posted yet. If the bot was down all day, the missed day is skipped rather than backfilled.
 pub fn due_date(now: DateTime<Tz>, post_hour: u32, last_posted: Option<&str>) -> Option<NaiveDate> {
   if now.hour() < post_hour {
     return None;
@@ -40,38 +44,56 @@ pub fn due_date(now: DateTime<Tz>, post_hour: u32, last_posted: Option<&str>) ->
   Some(target)
 }
 
-async fn last_posted(db: impl Executor<'_, Database = Postgres>) -> Result<Option<String>, sqlx::Error> {
+/// The key of the partial report to post now, if any. Each one is only due during its own hour, so
+/// a slot missed while the bot was down is skipped.
+fn due_partial(now: DateTime<Tz>, last_posted: Option<&str>) -> Option<String> {
+  if !PARTIAL_HOURS.contains(&now.hour()) {
+    return None;
+  }
+  let slot = format!("{}@{:02}", now.date_naive(), now.hour());
+  (last_posted != Some(slot.as_str())).then_some(slot)
+}
+
+async fn last_posted(db: impl Executor<'_, Database = Postgres>, key: &str) -> Result<Option<String>, sqlx::Error> {
   Ok(
     sqlx::query_scalar::<_, Option<String>>("SELECT value FROM kv_store WHERE key = $1;")
-      .bind(KV_KEY)
+      .bind(key)
       .fetch_optional(db)
       .await?
       .flatten(),
   )
 }
 
-/// Atomically records `date` as posted. Only one caller can win, so overlapping tasks or a restart
-/// can't post the same day twice (the same claim-first approach as alert posting).
-async fn claim_day(db: impl Executor<'_, Database = Postgres>, date: NaiveDate) -> Result<bool, sqlx::Error> {
+/// Atomically records `value` as posted. Only one caller can win, so overlapping tasks or a restart
+/// can't post the same report twice (the same claim-first approach as alert posting).
+async fn claim(
+  db: impl Executor<'_, Database = Postgres>,
+  key: &str,
+  value: &str,
+) -> Result<bool, sqlx::Error> {
   let result = sqlx::query(
     "INSERT INTO kv_store(key, value) VALUES ($1, $2)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
      WHERE kv_store.value IS DISTINCT FROM EXCLUDED.value;",
   )
-  .bind(KV_KEY)
-  .bind(date.to_string())
+  .bind(key)
+  .bind(value)
   .execute(db)
   .await?;
   Ok(result.rows_affected() == 1)
 }
 
-/// (guild_id, channel_id, agency) for every subscribed agency report.
+/// (guild_id, channel_id, agency) for every subscribed agency report, or only those that opted
+/// into partial reports.
 async fn target_channels(
   db: impl Executor<'_, Database = Postgres>,
+  partial_only: bool,
 ) -> Result<Vec<(i64, i64, String)>, sqlx::Error> {
   sqlx::query_as::<_, (i64, i64, String)>(
-    "SELECT guild_id, channel_id, agency FROM otp_report_channels ORDER BY guild_id, channel_id;",
+    "SELECT guild_id, channel_id, agency FROM otp_report_channels
+     WHERE partial OR NOT $1 ORDER BY guild_id, channel_id;",
   )
+  .bind(partial_only)
   .fetch_all(db)
   .await
 }
@@ -87,11 +109,11 @@ enum AgencyPost {
 async fn build_posts(
   shared: &CTASharedData,
   date: NaiveDate,
+  subtitle: &str,
 ) -> Result<Vec<(Agency, AgencyPost)>, sqlx::Error> {
-  let subtitle = date.format("%A, %B %-d").to_string();
   let mut posts = Vec::new();
   for agency in Agency::ALL {
-    if let Some(image) = image_report(&shared.db, agency, date, date, &subtitle).await? {
+    if let Some(image) = image_report(&shared.db, agency, date, date, subtitle).await? {
       let file = CreateAttachment::bytes(image.png, format!("{}.png", agency.as_str()))
         .description(image.summary);
       let note = image.headway_note.map(|n| format!("**{}** — {n}", agency.display_name()));
@@ -162,35 +184,64 @@ fn plan_posts(
   posts
 }
 
-async fn post_if_due(shared: &CTASharedData, http: &Http, hour: u32) -> Result<(), sqlx::Error> {
+/// Builds the reports for `date` and sends each subscribed channel its share. Silent posts don't
+/// notify anyone.
+async fn post_reports(
+  shared: &CTASharedData,
+  http: &Http,
+  date: NaiveDate,
+  subtitle: &str,
+  partial: bool,
+) -> Result<(), sqlx::Error> {
+  let targets = target_channels(&shared.db, partial).await?;
+  if targets.is_empty() {
+    return Ok(());
+  }
+  let reports = build_posts(shared, date, subtitle).await?;
+  let posts = plan_posts(&targets, &reports);
+  let mut sent = 0;
+  for (guild_id, channel_id, list) in &posts {
+    let mut message = build_message(list);
+    if partial {
+      message = message.flags(MessageFlags::SUPPRESS_NOTIFICATIONS);
+    }
+    match ChannelId::from(*channel_id as u64).send_message(http, message).await {
+      Ok(_) => sent += 1,
+      Err(e) => println!("OTP: couldn't post report to guild {guild_id}: {e}"),
+    }
+  }
+  println!("OTP: posted the {subtitle} report to {sent}/{} channels.", posts.len());
+  Ok(())
+}
+
+async fn post_daily_if_due(shared: &CTASharedData, http: &Http, hour: u32) -> Result<(), sqlx::Error> {
   let now = chrono::Utc::now().with_timezone(&Chicago);
-  let last = last_posted(&shared.db).await?;
+  let last = last_posted(&shared.db, KV_DAILY).await?;
   let Some(date) = due_date(now, hour, last.as_deref()) else {
     return Ok(());
   };
   // Claim before sending: if this fails or loses the race, nothing is posted.
-  if !claim_day(&shared.db, date).await? {
+  if !claim(&shared.db, KV_DAILY, &date.to_string()).await? {
     return Ok(());
   }
-
-  let reports = build_posts(shared, date).await?;
-  if reports.is_empty() {
-    println!("OTP: no observations for {date}; nothing to post.");
-    return Ok(());
-  }
-  let posts = plan_posts(&target_channels(&shared.db).await?, &reports);
-  let mut sent = 0;
-  for (guild_id, channel_id, list) in &posts {
-    match ChannelId::from(*channel_id as u64).send_message(http, build_message(list)).await {
-      Ok(_) => sent += 1,
-      Err(e) => println!("OTP: couldn't post daily report to guild {guild_id}: {e}"),
-    }
-  }
-  println!("OTP: posted the {date} report to {sent}/{} channels.", posts.len());
-  Ok(())
+  let subtitle = date.format("%A, %B %-d").to_string();
+  post_reports(shared, http, date, &subtitle, false).await
 }
 
-/// Checks once a minute whether the daily report is due.
+async fn post_partial_if_due(shared: &CTASharedData, http: &Http) -> Result<(), sqlx::Error> {
+  let now = chrono::Utc::now().with_timezone(&Chicago);
+  let last = last_posted(&shared.db, KV_PARTIAL).await?;
+  let Some(slot) = due_partial(now, last.as_deref()) else {
+    return Ok(());
+  };
+  if !claim(&shared.db, KV_PARTIAL, &slot).await? {
+    return Ok(());
+  }
+  let subtitle = now.format("%A, %B %-d · so far, as of %-I:%M %p").to_string();
+  post_reports(shared, http, service_date(now), &subtitle, true).await
+}
+
+/// Checks once a minute whether a report is due.
 pub async fn run(shared: Arc<CTASharedData>, http: Arc<Http>) {
   let hour = post_hour();
   println!("OTP: daily report will post after {hour:02}:00 Chicago time.");
@@ -198,8 +249,11 @@ pub async fn run(shared: Arc<CTASharedData>, http: Arc<Http>) {
   ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
   loop {
     ticker.tick().await;
-    if let Err(e) = post_if_due(&shared, &http, hour).await {
+    if let Err(e) = post_daily_if_due(&shared, &http, hour).await {
       println!("OTP: daily report check failed: {e}");
+    }
+    if let Err(e) = post_partial_if_due(&shared, &http).await {
+      println!("OTP: partial report check failed: {e}");
     }
   }
 }
@@ -241,6 +295,26 @@ mod tests {
     assert_eq!(
       notes_text(&[image(Some("one")), image(None), image(Some("two"))]).as_deref(),
       Some("one\ntwo")
+    );
+  }
+
+  #[test]
+  fn partials_are_due_once_in_each_of_their_hours() {
+    assert_eq!(due_partial(at(12, 7, 59), None), None);
+    assert_eq!(due_partial(at(12, 8, 0), None).as_deref(), Some("2026-12-12@08"));
+    assert_eq!(due_partial(at(12, 8, 1), Some("2026-12-12@08")), None);
+    assert_eq!(due_partial(at(12, 12, 0), Some("2026-12-12@08")).as_deref(), Some("2026-12-12@12"));
+    assert_eq!(due_partial(at(12, 18, 30), None).as_deref(), Some("2026-12-12@18"));
+    // Missed slots aren't made up later.
+    assert_eq!(due_partial(at(12, 13, 0), None), None);
+  }
+
+  #[test]
+  fn daily_is_due_once_the_service_day_is_over() {
+    assert_eq!(due_date(at(12, 2, 59), DEFAULT_POST_HOUR, None), None);
+    assert_eq!(
+      due_date(at(12, 3, 0), DEFAULT_POST_HOUR, None),
+      NaiveDate::from_ymd_opt(2026, 12, 11)
     );
   }
 

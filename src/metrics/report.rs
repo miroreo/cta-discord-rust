@@ -35,9 +35,9 @@ impl Period {
     }
   }
 
-  /// Inclusive service-date range, in Chicago time.
+  /// Inclusive service-date range. "Today" is the service day in progress (Chicago time).
   pub fn date_range(self) -> (NaiveDate, NaiveDate) {
-    let today = Utc::now().with_timezone(&Chicago).date_naive();
+    let today = super::service_date(Utc::now().with_timezone(&Chicago));
     self.date_range_from(today)
   }
 

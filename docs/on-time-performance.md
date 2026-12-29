@@ -114,9 +114,11 @@ stop of every trip took about 1.5 GB).
 
 - **`/ontime agency [period]`**: an image (see below) with a one-line headway summary where the
   agency has frequent service. `period` is `today` (default), `yesterday`, `7d` or `30d`.
-- **Daily post**: after `OTP_POST_HOUR` (default 6, Chicago time) the bot posts the previous service
+- **Daily post**: after `OTP_POST_HOUR` (default 3, Chicago time, when the service day ends) the bot posts the previous service
   day for each agency that has data. It claims the day in `kv_store` (`otp_last_posted`) before
   posting, so a restart cannot post twice. Same image as `/ontime`.
+- **Partial reports**: opt-in per agency, posted silently at 8 AM, noon and 6 PM covering the
+  service day so far (see [subscriptions.md](subscriptions.md#daily-report-posting)).
 - **`/subscribe`**: a private setup panel (needs Manage Server) with a channel picker, a menu for
   "Service alerts" and "Daily on-time report", and an Unsubscribe button. Every change saves
   immediately. When a channel is picked, the bot posts a short note there first, so a channel it
@@ -169,7 +171,7 @@ Migrations are in `migrations/`. Several were added for this work: `create_obser
 | `PACE_OTP_ENABLED` | Pace | Must be `1`; off by default |
 | `PACE_OTP_ROUTES` | Pace | Comma-separated route numbers, e.g. `208,290`. Empty disables Pace |
 | `PACE_OTP_POLL_SECS` | Pace | Default 300 |
-| `OTP_POST_HOUR` | Daily post | 0-23, default 6 |
+| `OTP_POST_HOUR` | Daily post | 0-23, default 3 |
 | `CACHE_DIRECTORY` | Schedule loader | Where `google_transit.zip` is cached |
 | `CTA_RAIL_API_KEY`, `CTA_BUS_API_KEY` | `/arrivals`, `/bus`, etc. | Still used by the existing commands, no longer by the OTP collectors |
 
