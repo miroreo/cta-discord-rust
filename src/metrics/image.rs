@@ -49,7 +49,7 @@ fn route_colors(agency: Agency, route_id: &str) -> Option<(&'static str, &'stati
     (Agency::Metra, "MD-W") => Some(("#ffc20e", BLACK)),
     (Agency::Metra, "NCS") => Some(("#7a3b86", WHITE)),
     (Agency::Metra, "RI") => Some(("#e31837", WHITE)),
-    (Agency::Metra, "SWS") => Some(("#00a359", WHITE)),
+    (Agency::Metra, "SWS") => Some(("#0042a8", WHITE)),
     (Agency::Metra, "UP-N") => Some(("#0b6b3a", WHITE)),
     (Agency::Metra, "UP-NW") => Some(("#ffd23f", BLACK)),
     (Agency::Metra, "UP-W") => Some(("#f4a2b8", BLACK)),
