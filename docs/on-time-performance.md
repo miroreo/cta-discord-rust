@@ -126,16 +126,19 @@ stop of every trip took about 1.5 GB).
 
 Styled like the arrival display: flat route colors, white Helvetica (rendered with `resvg` from
 `assets/ttf`), a bar whose length is the on-time percentage, the percentage and average delay on
-the right, and the overall figure in the header.
+the right, and the overall figure in the header. A 100% bar spans the whole row, so the text sits
+on top of it: it takes the route's text color over the bar and white or gray over the track.
 
 - **CTA Rail and Metra**: every line, worst first, in the line's color (`route_colors`). Black text
-  on the light colors (Yellow, Metra MD-W, UP-NW, UP-W).
+  on the light colors (Yellow, Metra MD-W, UP-NW, UP-W). CTA rail matches the arrival display.
 - **CTA Bus and Pace**: the 5 worst and 5 best routes among those with at least
   `MIN_OBSERVATIONS_TO_RANK` observations (fewer routes than that: one list). Bus routes are
   labeled "22 Clark" and colored with the `route_color`/`route_text_color` from CTA's GTFS, which
   CTA assigns by type of service (express, core, local, ...). Names and colors are saved to the
   `route_names` table whenever the CTA schedule loads, because reports only have the database.
   Pace has no names or colors, so it shows route ids in a neutral color.
+- Row text has at least 3:1 contrast (`MIN_CONTRAST`) with what is behind it; a test checks every
+  line at every percentage, except that CTA's white on Blue and Pink (2.9 and 2.7) is kept. A feed text color that falls short is replaced with white or black.
 - Bars darker than a luminance threshold get a thin outline so they stay visible on the dark track.
 - The image carries alt text (worst and best route). If a report can't be drawn, or there is no
   route data, the old text embed is posted instead.
