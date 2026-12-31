@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use svg::node::element::{ClipPath, Rectangle, Text};
 use svg::Document;
 
+use super::not_run::NotRunSummary;
 use super::report::{format_delay, route_display_name, RouteSummary, MIN_OBSERVATIONS_TO_RANK};
 use super::schedule::RouteInfo;
 use super::Agency;
@@ -22,6 +23,9 @@ const BACKGROUND: &str = "#1e1e1e";
 const TRACK: &str = "#2a2a2a";
 const GRAY: &str = "#a0a0a0";
 const OUTLINE: &str = "#7a7a7a";
+/// The tint for trips that ran but not on time: apart from the solid bar, with the numbers over it
+/// still legible.
+const FADED_OPACITY: f32 = 0.35;
 const WHITE: &str = "#ffffff";
 const BLACK: &str = "#000000";
 /// Bus and Pace routes have no brand colors.
@@ -59,11 +63,15 @@ fn route_colors(agency: Agency, route_id: &str) -> Option<(&'static str, &'stati
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRow {
+  pub route_id: String,
   pub label: String,
   pub color: String,
   pub text_color: String,
   pub pct: f64,
   pub avg: String,
+  /// Trips that never ran, and their part (0 to 1) of the route's trips.
+  pub not_run: i64,
+  pub not_run_share: f64,
 }
 
 /// Longest label drawn; longer GTFS names would run into the numbers on the right.
@@ -142,6 +150,9 @@ impl ImageRow {
       }
     };
     ImageRow {
+      route_id: r.route_id.clone(),
+      not_run: 0,
+      not_run_share: 0.0,
       label: route_label(agency, &r.route_id, names),
       color,
       text_color,
@@ -193,6 +204,19 @@ pub fn select_rows(
   Layout::Split { worst: ranked, best }
 }
 
+fn add_not_run(layout: &mut Layout, counts: &[NotRunSummary]) {
+  let rows: Vec<&mut ImageRow> = match layout {
+    Layout::List(rows) => rows.iter_mut().collect(),
+    Layout::Split { worst, best } => worst.iter_mut().chain(best.iter_mut()).collect(),
+  };
+  for row in rows {
+    if let Some(c) = counts.iter().find(|c| c.route_id == row.route_id) {
+      row.not_run = c.not_run;
+      row.not_run_share = c.not_run_share();
+    }
+  }
+}
+
 fn overall_pct(rows: &[RouteSummary]) -> f64 {
   let total: i64 = rows.iter().map(|r| r.total).sum();
   let on_time: i64 = rows.iter().map(|r| r.on_time).sum();
@@ -232,14 +256,17 @@ fn text_layers(row: &ImageRow, bar: f32) -> [TextLayer<'_>; 2] {
   let on_bar = row.text_color.as_str();
   [
     TextLayer { side: "bar", x: 0.0, width: bar, background: &row.color, main: on_bar, detail: on_bar },
-    TextLayer { side: "track", x: bar, width: WIDTH as f32 - bar, background: TRACK, main: WHITE, detail: GRAY },
+    TextLayer { side: "track", x: bar, width: WIDTH as f32 - bar, background: TRACK, main: WHITE, detail: WHITE },
   ]
 }
 
 fn add_row(doc: Document, y: f32, row: &ImageRow) -> Document {
   let right = WIDTH as f32 - 25.0;
-  // A 100% bar fills the whole row, running under the numbers.
-  let bar = WIDTH as f32 * row.pct.clamp(0.0, 100.0) as f32 / 100.0;
+  // The row stands for all of the route's trips: the bar for the on-time share of those that ran,
+  // a faded stretch for the rest of those that ran, and empty track for those that never did. With none
+  // missing, a 100% bar fills the whole row, running under the numbers.
+  let missing = WIDTH as f32 * row.not_run_share.clamp(0.0, 1.0) as f32;
+  let bar = (WIDTH as f32 - missing) * row.pct.clamp(0.0, 100.0) as f32 / 100.0;
   let fill = if is_dark(&row.color) {
     rect(1.0, y + 1.0, (bar - 2.0).max(0.0), ROW_HEIGHT - 2.0, &row.color)
       .set("stroke", OUTLINE)
@@ -248,8 +275,17 @@ fn add_row(doc: Document, y: f32, row: &ImageRow) -> Document {
     rect(0.0, y, bar, ROW_HEIGHT, &row.color)
   };
   let pct = format!("{:.0}%", row.pct);
-  let avg = format!("avg {}", row.avg);
+  let avg = match row.not_run {
+    0 => format!("avg {}", row.avg),
+    // A handful out of thousands (bus routes over a month) must not read as none.
+    _ if row.not_run_share < 0.005 => format!("<1% didn't run · avg {}", row.avg),
+    _ => format!("{:.0}% didn't run · avg {}", row.not_run_share * 100.0, row.avg),
+  };
   let mut doc = doc.add(rect(0.0, y, WIDTH as f32, ROW_HEIGHT, TRACK)).add(fill);
+  let off_schedule = WIDTH as f32 - missing - bar;
+  if off_schedule > 0.0 {
+    doc = doc.add(rect(bar, y, off_schedule, ROW_HEIGHT, &row.color).set("fill-opacity", FADED_OPACITY));
+  }
   for layer in text_layers(row, bar) {
     let id = format!("{}-{y}", layer.side);
     let clip = format!("url(#{id})");
@@ -320,6 +356,16 @@ pub fn build_document(
       )
     }
   };
+  let rows: Vec<&ImageRow> = match layout {
+    Layout::List(rows) => rows.iter().collect(),
+    Layout::Split { worst, best } => worst.iter().chain(best).collect(),
+  };
+  let key = if rows.iter().any(|r| r.not_run > 0) {
+    "Faded: ran, not on time · Empty: didn't run"
+  } else {
+    "Faded: ran, not on time"
+  };
+  let footer = format!("{key} · {footer}");
   doc.add(text(25.0, y + 22.0, 16, &footer, GRAY, false, false))
 }
 
@@ -347,12 +393,14 @@ pub fn render_report(
   subtitle: &str,
   rows: &[RouteSummary],
   names: &HashMap<String, RouteInfo>,
+  not_run: &[NotRunSummary],
 ) -> Option<ImageReport> {
   if rows.is_empty() {
     return None;
   }
   let overall = overall_pct(rows);
-  let layout = select_rows(agency, rows, names);
+  let mut layout = select_rows(agency, rows, names);
+  add_not_run(&mut layout, not_run);
   let subtitle = match agency {
     Agency::CtaBus | Agency::Pace => format!("{subtitle} · {} routes", rows.len()),
     _ => subtitle.to_string(),
@@ -564,12 +612,12 @@ mod tests {
   #[test]
   fn renders_a_png() {
     let rows = [row("Red", 100, 82), row("Blue", 100, 77)];
-    let report = render_report(Agency::CtaRail, "Saturday, December 26", &rows, &HashMap::new()).expect("rendered");
+    let report = render_report(Agency::CtaRail, "Saturday, December 26", &rows, &HashMap::new(), &[]).expect("rendered");
     assert_eq!(&report.png[..8], b"\x89PNG\r\n\x1a\n");
   }
 
   #[test]
   fn no_rows_means_no_image() {
-    assert!(render_report(Agency::CtaRail, "x", &[], &HashMap::new()).is_none());
+    assert!(render_report(Agency::CtaRail, "x", &[], &HashMap::new(), &[]).is_none());
   }
 }

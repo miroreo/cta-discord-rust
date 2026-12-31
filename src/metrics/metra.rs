@@ -12,7 +12,7 @@ use sqlx::{Pool, Postgres};
 use tokio::time::{interval, MissedTickBehavior};
 
 use super::schedule::{Anchor, RailSchedule, GTFS_ROUTE_TYPE_RAIL};
-use super::{record_observation, Agency, Observation};
+use super::{record_cancellation, record_observation, Agency, Cancellation, Observation};
 
 /// Public, no credentials needed.
 const SCHEDULE_URL: &str = "https://schedules.metrarail.com/gtfs/schedule.zip";
@@ -108,10 +108,26 @@ pub struct TripFeed {
   pub stops: Vec<(String, DateTime<Utc>)>,
 }
 
-fn parse_trip_updates(body: &[u8]) -> Result<Vec<TripFeed>, serde_json::Error> {
+/// One poll of a realtime feed.
+#[derive(Debug, Default)]
+pub struct Feed {
+  pub trips: Vec<TripFeed>,
+  /// (trip_id, service_date) of trips marked cancelled.
+  pub cancelled: Vec<(String, NaiveDate)>,
+}
+
+fn parse_trip_updates(body: &[u8]) -> Result<Feed, serde_json::Error> {
   let entities: Vec<Entity> = serde_json::from_slice(body)?;
-  Ok(
-    entities
+  let cancelled = entities
+    .iter()
+    .filter_map(|e| e.trip_update.as_ref())
+    .filter(|u| u.trip.schedule_relationship == Some(SCHEDULE_REL_CANCELED))
+    .filter_map(|u| {
+      let date = NaiveDate::parse_from_str(u.trip.start_date.as_deref()?, "%Y%m%d").ok()?;
+      Some((u.trip.trip_id.clone(), date))
+    })
+    .collect();
+  let trips = entities
       .into_iter()
       .filter_map(|e| e.trip_update)
       .filter(|u| u.trip.schedule_relationship != Some(SCHEDULE_REL_CANCELED))
@@ -128,8 +144,8 @@ fn parse_trip_updates(body: &[u8]) -> Result<Vec<TripFeed>, serde_json::Error> {
           .collect();
         Some(TripFeed { trip_id: u.trip.trip_id, service_date: date, stops })
       })
-      .collect(),
-  )
+      .collect();
+  Ok(Feed { trips, cancelled })
 }
 
 // ---- Arrival inference ----
@@ -155,6 +171,11 @@ pub struct ArrivalTracker {
 }
 
 impl ArrivalTracker {
+  /// Drops a cancelled trip, so its leaving the feed isn't mistaken for reaching its next stops.
+  pub fn forget(&mut self, trip_id: &str, service_date: NaiveDate) {
+    self.trips.remove(&(trip_id.to_string(), service_date));
+  }
+
   pub fn update(&mut self, now: DateTime<Utc>, feed: Vec<TripFeed>) -> Vec<Arrived> {
     let mut out = Vec::new();
     let mut present = HashSet::new();
@@ -229,7 +250,7 @@ pub fn observe(schedule: &RailSchedule, a: &Arrived) -> Option<Observation> {
   })
 }
 
-async fn fetch_trip_updates(client: &reqwest::Client, token: &str) -> Result<Vec<TripFeed>, String> {
+async fn fetch_trip_updates(client: &reqwest::Client, token: &str) -> Result<Feed, String> {
   let body = client
     .get(TRIP_UPDATES_URL)
     .bearer_auth(token)
@@ -300,8 +321,24 @@ pub async fn run(db: Pool<Postgres>) {
         continue;
       }
     };
-    let trips = feed.len();
-    let arrivals = tracker.update(Utc::now(), feed);
+    for (trip_id, service_date) in &feed.cancelled {
+      tracker.forget(trip_id, *service_date);
+      let Some((route_id, scheduled_at)) = schedule.trip_start(trip_id, *service_date) else {
+        continue;
+      };
+      let c = Cancellation {
+        agency: Agency::Metra,
+        route_id: route_id.to_string(),
+        trip_id: trip_id.clone(),
+        service_date: *service_date,
+        scheduled_at,
+      };
+      if let Err(e) = record_cancellation(&db, &c).await {
+        println!("OTP: failed to record Metra cancellation: {e}");
+      }
+    }
+    let trips = feed.trips.len();
+    let arrivals = tracker.update(Utc::now(), feed.trips);
     let (mut scored, mut stored) = (0, 0);
     for a in &arrivals {
       let Some(obs) = observe(&schedule, a) else { continue };
@@ -399,6 +436,8 @@ mod tests {
       {"id":"3","vehicle":{}}
     ]"#;
     let parsed = parse_trip_updates(json).unwrap();
+    assert_eq!(parsed.cancelled, [("B".to_string(), NaiveDate::from_ymd_opt(2026, 12, 14).unwrap())]);
+    let parsed = parsed.trips;
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].trip_id, "A");
     let ids: Vec<_> = parsed[0].stops.iter().map(|(s, _)| s.as_str()).collect();
@@ -448,6 +487,14 @@ mod tests {
     let out = t.update(utc(19, 1, 0), vec![]);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].stop_id, "END");
+  }
+
+  #[test]
+  fn a_forgotten_trip_records_no_arrivals_when_it_leaves() {
+    let mut t = ArrivalTracker::default();
+    t.update(utc(19, 0, 0), vec![feed("A", &[("S1", utc(19, 0, 50))])]);
+    t.forget("A", NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+    assert!(t.update(utc(19, 1, 0), vec![]).is_empty());
   }
 
   #[test]
