@@ -8,6 +8,7 @@ pub mod grid;
 pub mod headway;
 pub mod image;
 pub mod metra;
+pub mod not_run;
 pub mod pace;
 pub mod report;
 pub mod schedule;
@@ -123,6 +124,37 @@ pub async fn record_observation(
   .execute(db)
   .await?;
   Ok(result.rows_affected() == 1)
+}
+
+/// A scheduled trip the agency says is not running.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cancellation {
+  pub agency: Agency,
+  pub route_id: String,
+  pub trip_id: String,
+  pub service_date: NaiveDate,
+  /// The trip's scheduled start.
+  pub scheduled_at: DateTime<Tz>,
+}
+
+/// Stores a cancellation. Feeds repeat them on every poll, so repeats are ignored.
+pub async fn record_cancellation(
+  db: impl Executor<'_, Database = Postgres>,
+  c: &Cancellation,
+) -> Result<(), sqlx::Error> {
+  sqlx::query(
+    "INSERT INTO cancellations(agency, route_id, trip_id, service_date, scheduled_at)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (agency, trip_id, service_date) DO NOTHING;",
+  )
+  .bind(c.agency.as_str())
+  .bind(&c.route_id)
+  .bind(&c.trip_id)
+  .bind(c.service_date)
+  .bind(c.scheduled_at.to_utc())
+  .execute(db)
+  .await?;
+  Ok(())
 }
 
 #[cfg(test)]

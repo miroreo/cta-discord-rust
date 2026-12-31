@@ -16,11 +16,11 @@ use sqlx::{Pool, Postgres};
 use tokio::time::{interval, MissedTickBehavior};
 
 use super::collector::{load_cta_schedule, ScheduleScope, SCHEDULE_REFRESH, SCHEDULE_RETRY};
-use super::metra::{ArrivalTracker, Arrived, TripFeed};
+use super::metra::{ArrivalTracker, Arrived, Feed, TripFeed};
 use super::schedule::{
   Anchor, RailSchedule, GTFS_ROUTE_TYPE_BUS, GTFS_ROUTE_TYPE_SUBWAY,
 };
-use super::{record_observation, Agency, Observation};
+use super::{record_cancellation, record_observation, Agency, Cancellation, Observation};
 
 const TRIP_UPDATES_URL: &str = "https://transitdata.transitchicago.com/GtfsRealtime/TripUpdates.pb";
 /// The file is ~550 KB, so this is deliberately not faster. Override with `CTA_GTFS_POLL_SECS`.
@@ -121,6 +121,42 @@ fn trip_feeds(msg: pb::FeedMessage) -> Vec<TripFeed> {
     .collect()
 }
 
+/// (trip_id, service_date) of trips marked cancelled. These usually have no vehicle.
+fn cancelled_trips(msg: &pb::FeedMessage) -> Vec<(String, NaiveDate)> {
+  msg
+    .entity
+    .iter()
+    .filter_map(|e| e.trip_update.as_ref()?.trip.as_ref())
+    .filter(|t| t.schedule_relationship == Some(SCHEDULE_REL_CANCELED))
+    .filter_map(|t| {
+      let date = NaiveDate::parse_from_str(t.start_date.as_deref()?, "%Y%m%d").ok()?;
+      Some((t.trip_id.clone()?, date))
+    })
+    .collect()
+}
+
+/// Places a cancelled trip in the rail or bus schedule.
+fn cancellation(
+  rail: &RailSchedule,
+  bus: &RailSchedule,
+  trip_id: &str,
+  service_date: NaiveDate,
+) -> Option<Cancellation> {
+  let (schedule, agency) = if rail.knows_trip(trip_id) {
+    (rail, Agency::CtaRail)
+  } else {
+    (bus, Agency::CtaBus)
+  };
+  let (route_id, scheduled_at) = schedule.trip_start(trip_id, service_date)?;
+  Some(Cancellation {
+    agency,
+    route_id: route_id.to_string(),
+    trip_id: trip_id.to_string(),
+    service_date,
+    scheduled_at,
+  })
+}
+
 /// Scores an arrival against the schedule it belongs to. Rail is scored at every stop; buses only
 /// at arterial non-terminal stops (the others have interpolated schedule times, or are layovers).
 pub fn observe(rail: &RailSchedule, bus: &RailSchedule, a: &Arrived) -> Option<Observation> {
@@ -152,7 +188,7 @@ pub fn observe(rail: &RailSchedule, bus: &RailSchedule, a: &Arrived) -> Option<O
   })
 }
 
-async fn fetch(client: &reqwest::Client, key: &str) -> Result<Vec<TripFeed>, String> {
+async fn fetch(client: &reqwest::Client, key: &str) -> Result<Feed, String> {
   // The key is in the URL, so errors must not echo it.
   let bytes = client
     .get(TRIP_UPDATES_URL)
@@ -166,7 +202,8 @@ async fn fetch(client: &reqwest::Client, key: &str) -> Result<Vec<TripFeed>, Str
     .await
     .map_err(|e| e.without_url().to_string())?;
   let msg = pb::FeedMessage::decode(bytes).map_err(|e| format!("bad trip updates feed: {e}"))?;
-  Ok(trip_feeds(msg))
+  let cancelled = cancelled_trips(&msg);
+  Ok(Feed { trips: trip_feeds(msg), cancelled })
 }
 
 struct Schedules {
@@ -259,8 +296,17 @@ pub async fn run(db: Pool<Postgres>) {
         continue;
       }
     };
-    let trips = feed.len();
-    let arrivals = tracker.update(Utc::now(), feed);
+    for (trip_id, service_date) in &feed.cancelled {
+      tracker.forget(trip_id, *service_date);
+      let Some(c) = cancellation(&schedules.rail, &schedules.bus, trip_id, *service_date) else {
+        continue;
+      };
+      if let Err(e) = record_cancellation(&db, &c).await {
+        println!("OTP: failed to record CTA cancellation: {e}");
+      }
+    }
+    let trips = feed.trips.len();
+    let arrivals = tracker.update(Utc::now(), feed.trips);
     let (mut scored, mut stored) = (0, 0);
     for a in &arrivals {
       let Some(obs) = observe(&schedules.rail, &schedules.bus, a) else { continue };
@@ -320,6 +366,10 @@ mod tests {
     };
     // Through the wire format, as the real feed arrives.
     let decoded = pb::FeedMessage::decode(msg.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(
+      cancelled_trips(&decoded),
+      [("cancelled".to_string(), NaiveDate::from_ymd_opt(2026, 12, 27).unwrap())]
+    );
     let feeds = trip_feeds(decoded);
     assert_eq!(feeds.len(), 1);
     assert_eq!(feeds[0].trip_id, "good");
@@ -384,6 +434,11 @@ mod tests {
     assert_eq!(o.agency, Agency::CtaRail);
     assert_eq!(o.route_id, "Red");
     assert_eq!(super::super::delay_secs(o.scheduled_at, o.actual_at), 180);
+    // A cancelled trip is placed by its scheduled start.
+    let c = cancellation(&rail, &bus, "T1", o.service_date).unwrap();
+    assert_eq!((c.agency, c.route_id.as_str()), (Agency::CtaRail, "Red"));
+    assert_eq!(c.scheduled_at, Chicago.with_ymd_and_hms(2026, 12, 27, 8, 0, 0).unwrap());
+    assert!(cancellation(&rail, &bus, "NOPE", o.service_date).is_none());
     // Unknown trip, unknown stop, and an absurd delay are all ignored.
     assert!(observe(&rail, &bus, &arrived("NOPE", "B", 8, 13)).is_none());
     assert!(observe(&rail, &bus, &arrived("T1", "Z", 8, 13)).is_none());

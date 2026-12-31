@@ -554,6 +554,13 @@ impl RailSchedule {
     self.trips.get(&anchor.trip_id).map(|t| t.route_id.as_str())
   }
 
+  /// A trip's route and scheduled departure from its first stop.
+  pub fn trip_start(&self, trip_id: &str, service_date: NaiveDate) -> Option<(&str, DateTime<Tz>)> {
+    let trip = self.trips.get(trip_id)?;
+    let start = Self::service_day_start(service_date)? + Duration::seconds(trip.first.2);
+    Some((trip.route_id.as_str(), start))
+  }
+
   /// Whether `stop_id` is where the anchored trip ends.
   pub fn is_last_stop(&self, anchor: &Anchor, stop_id: &str) -> bool {
     self

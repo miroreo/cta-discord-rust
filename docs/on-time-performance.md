@@ -28,6 +28,17 @@ only counts when the scheduled gap is 1 to 15 minutes (frequent service), so Met
 
 Both appear in `/ontime` and the daily post. Headway lives in `src/metrics/headway.rs`.
 
+**Late trips that never ran** (`src/metrics/not_run.rs`): `not run / (late + not run)`, counted in
+whole trips. *Not run* is a trip the realtime feed marked cancelled, due by now, with no observed
+arrival. *Late* is a trip that was late at the last stop observed. A trip cancelled partway counts
+as run. The feeds give no reason for a cancellation. Late trips are only counted from the first
+date with a saved cancellation for that agency, and no figure is shown before there is one. The
+on-time percentage itself still covers only arrivals that happened.
+
+In the report image, each row stands for all of the route's trips. The colored bar is the on-time
+percentage of those that ran, a faded stretch is the rest of those that ran, and the empty end is the
+share that never ran (`not run / (ran + not run)`), also written beside the average delay. A route with no arrivals at all has no row.
+
 ## Where the data comes from
 
 | Agency | Realtime source | Schedule | Scored at |
@@ -43,7 +54,7 @@ upcoming stop. The feed's `trip_id` values are the static schedule's own, so a t
 time at a stop is a direct lookup: **no matching or "pinning" is involved.** Checked against the
 current schedule, rail trip ids matched 100% and bus 97%. Stop ids matched 99.9%.
 
-Skipped: cancelled trips, trips with no vehicle assigned (their predictions are just the schedule),
+Skipped when scoring arrivals: cancelled trips (saved to `cancellations`), trips with no vehicle assigned (their predictions are just the schedule),
 trips with no service date, and skipped stops.
 
 Needs `CTA_GTFS_KEY`. Without it the collector logs that it is off and does nothing.
@@ -154,6 +165,7 @@ on top of it: it takes the route's text color over the bar and white or gray ove
 |---|---|
 | `observations` | One row per (agency, trip, stop, service date): scheduled time, actual time, delay in seconds, route |
 | `otp_guilds` | Per-server report channel / opt-out. **Replaced by `otp_report_channels` on the per-agency-channels branch** |
+| `cancellations` | One row per cancelled (agency, trip, service date), with its scheduled start |
 | `route_names` | GTFS route name and colors per (agency, route), refreshed when the CTA schedule loads; used to label and color bus routes in report images |
 | `otp_pins`, `otp_seen` | Left from the pinning approach; nothing uses them now |
 | `guilds`, `kv_store`, `current_alerts`, `alert_history` | Existing bot tables |
@@ -186,6 +198,8 @@ Migrations are in `migrations/`. Several were added for this work: `create_obser
 - **Old rows.** The `observations` table still holds rows from earlier collection methods (Train
   Tracker / Bus Tracker with pinning, which skewed early, and a short-lived timepoint-only bus
   scorer). They can skew `/ontime` for the days they cover.
+- **Cancellations are only what the feed declares.** A trip that silently never shows up is not
+  counted. Metra's feed has not yet been seen marking an annulled train as cancelled.
 - **Coverage after a restart.** The arrival tracker's state is in memory, so a restart loses the
   arrivals that happen while the bot is down, a few stops per vehicle.
 - **Metra's server returns the occasional 500.** The collector logs it and skips that poll.

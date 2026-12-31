@@ -176,6 +176,19 @@ pub fn format_summary(agency: Agency, rows: &[RouteSummary]) -> String {
 /// Discord rejects an embed description longer than this.
 const MAX_DESCRIPTION_CHARS: usize = 4000;
 
+/// Trips that never ran, per route. An extra, so a failed query only leaves them out.
+async fn not_run_counts(
+  db: &sqlx::Pool<Postgres>,
+  agency: Agency,
+  from: NaiveDate,
+  to: NaiveDate,
+) -> Vec<super::not_run::NotRunSummary> {
+  super::not_run::summarize(db, agency, from, to).await.unwrap_or_else(|e| {
+    println!("OTP: cancellation query failed: {e}");
+    Vec::new()
+  })
+}
+
 /// The full report text for one agency: on-time performance, plus headways where the agency has
 /// frequent service. `None` when there are no observations at all.
 pub async fn full_report(
@@ -189,6 +202,9 @@ pub async fn full_report(
     return Ok(None);
   }
   let mut text = format_summary(agency, &rows);
+  if let Some(line) = super::not_run::line(agency, &not_run_counts(db, agency, from, to).await) {
+    text = format!("{line}\n{text}");
+  }
   // The headway section is an extra: a failed query shouldn't hide the on-time figures.
   match super::headway::summarize(db, agency, from, to).await {
     Ok(gaps) => {
@@ -272,9 +288,18 @@ pub async fn image_report(
     println!("OTP: route info query failed: {e}");
     Default::default()
   });
-  let Some(image) = super::image::render_report(agency, subtitle, &rows, &names) else {
+  let counts = not_run_counts(db, agency, from, to).await;
+  let not_run = super::not_run::line(agency, &counts);
+  let subtitle = match &not_run {
+    Some(line) => format!("{subtitle} · {line}"),
+    None => subtitle.to_string(),
+  };
+  let Some(mut image) = super::image::render_report(agency, &subtitle, &rows, &names, &counts) else {
     return Ok(None);
   };
+  if let Some(line) = not_run {
+    image.summary = format!("{} {line}.", image.summary);
+  }
   // Headways are an extra: a failed query shouldn't hide the image.
   let headway_note = match super::headway::summarize(db, agency, from, to).await {
     Ok(gaps) => super::headway::overall_line(&gaps),
